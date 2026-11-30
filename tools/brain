@@ -16,12 +16,14 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 # A second checkout (a git worktree) next to the first one sets its own ports, unit name and pack data in its
 # tools/local.env (not in git); see tools/testserver.
+sdk_override=${AIPLAYER_CLAUDE_SDK:-}
 [[ -f $ROOT/tools/local.env ]] && { set -a; source "$ROOT/tools/local.env"; set +a; }
+[[ -z $sdk_override ]] || export AIPLAYER_CLAUDE_SDK="$sdk_override"
 UNIT=${AIPLAYER_BRAIN_UNIT:-aiplayer-brain-test}
 RUN="$ROOT/.run/brain"
 DATA="$ROOT/brain/data/testserver"
 LOG="$ROOT/brain/data/dev-testserver.log"
-NODE=${AIPLAYER_NODE:-$HOME/.nvm/versions/node/v24.22.1/bin/node}
+NODE=$(realpath -ms -- "${AIPLAYER_NODE:-$HOME/.nvm/versions/node/v24.22.1/bin/node}")
 BRIDGE_PORT=${AIPLAYER_TEST_BRIDGE_PORT:-25591}
 PANEL_PORT=${AIPLAYER_BRAIN_PANEL_PORT:-28765}
 PACKDATA=${AIPLAYER_BRAIN_PACKDATA:-$ROOT/brain/packdata}
@@ -32,6 +34,12 @@ running() { systemctl --user is-active --quiet "$UNIT"; }
 pid() { systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null || true; }
 deployed() { [[ -f $RUN/VERSION ]] && cat "$RUN/VERSION" || true; }
 describe() { git -C "$ROOT" log -1 --format='%h %s' "$1" 2>/dev/null | cut -c1-110; }
+
+CLEAN=
+cleanup() {
+    [[ -n $CLEAN ]] || return 0
+    rm -rf "$CLEAN"
+}
 
 start() {
     [[ -f $RUN/src/main.ts ]] || die "nothing is deployed yet: tools/brain deploy"
@@ -74,16 +82,23 @@ stop() {
 
 # Puts brain/ as it is at a commit (HEAD when none is given) in place of the running copy, and restarts.
 deploy() {
-    local commit tmp
+    local commit tmp claude
     commit=$(git -C "$ROOT" rev-parse --verify --quiet "${1:-HEAD}^{commit}") || die "no such commit: ${1:-HEAD}"
+    [[ -x $NODE ]] || die "node not found at $NODE (set AIPLAYER_NODE)"
     mkdir -p "$ROOT/.run"
     tmp=$(mktemp -d "$ROOT/.run/brain.XXXXXX")
+    CLEAN=$tmp; trap cleanup EXIT
     git -C "$ROOT" archive "$commit" brain | tar -x -C "$tmp"
+    [[ -f $tmp/brain/src/main.ts ]] || die "${1:-HEAD} has no brain/src/main.ts"
+    # The Claude SDK only when this instance's settings have a Claude subscription (or AIPLAYER_CLAUDE_SDK=yes).
+    claude=$(bash "$ROOT/tools/brain-deps" claude "$tmp/brain" "$NODE" "$DATA/config.json")
+    bash "$ROOT/tools/brain-deps" install "$tmp/brain" "$NODE" "$claude"
     printf '%s\n' "$commit" >"$tmp/brain/VERSION"
     stop >/dev/null
     rm -rf "$RUN"
     mv "$tmp/brain" "$RUN"
     rmdir "$tmp"
+    CLEAN=
     start
 }
 

@@ -51,6 +51,19 @@ const CONTEXT_LENGTH_RE =
 
 const QUOTA_RE = /insufficient_quota|quota exceeded|billing|credit balance/i
 
+export function classifySubscriptionError(message: string, status?: number | null): LlmError {
+  // Some CLI terminal results retain only the provider's formatted error message.
+  const httpStatus = status ?? Number(/\bAPI Error:\s*(\d{3})\b/i.exec(message)?.[1])
+  if (/usage limit|hit your limit/i.test(message) || QUOTA_RE.test(message)) {
+    return new LlmError('rate_limit', message, { retryable: false })
+  }
+  if (httpStatus >= 400 && httpStatus < 600) return classifyHttpError(httpStatus, message, undefined, undefined)
+  if (CONTEXT_LENGTH_RE.test(message)) return new LlmError('context_length', message)
+  if (/overloaded/i.test(message)) return new LlmError('overloaded', message)
+  if (/rate[ _]limit/i.test(message)) return new LlmError('rate_limit', message)
+  return new LlmError('bad_request', message)
+}
+
 /**
  * 按 HTTP 状态码和错误正文分类。errorType 是正文里各家自己的错误类型字段
  * （OpenAI 的 error.code / error.type，Anthropic 的 error.type）。

@@ -89,9 +89,10 @@ async function useModel(line, providerId, modelId, control, what) {
 }
 
 /** 适配器的开关画成表单项。scope 是 provider 或 model：只画跟着它走的那些。返回一个读出当前值的函数。 */
-function optionFields(box, kind, scope, currentOptions) {
+function optionFields(box, kind, scope, currentOptions, modelName) {
   const adapter = providerState.adapters.find((a) => a.kind === kind)
   const readers = new Map()
+  const modelListeners = []
   put(box, 
     ...(adapter?.options ?? [])
       .filter((opt) => (opt.scope ?? 'model') === scope)
@@ -99,14 +100,39 @@ function optionFields(box, kind, scope, currentOptions) {
         const value = currentOptions && opt.key in currentOptions ? currentOptions[opt.key] : opt.default
         if (opt.type === 'boolean') {
           const input = h('input', { type: 'checkbox', checked: value === true })
+          if (modelName && opt.key === 'fastMode') {
+            modelListeners.push((model) => {
+              input.disabled = model?.supportsFast === false
+              if (input.disabled) input.checked = false
+            })
+          }
           readers.set(opt.key, () => input.checked)
-          return h('div', null, h('label', { class: 'check' }, input, ` ${opt.key}`), h('p', { class: 'hint', text: opt.description }))
+          return h('div', null, h('label', { class: 'check' }, input, ` ${opt.label ?? opt.key}`), h('p', { class: 'hint', text: opt.description }))
         }
-        const input = h('select', null, (opt.values ?? []).map((v) => h('option', { value: v, text: v, selected: v === value })))
+        const input = h('select', { id: `option-${scope}-${opt.key}` }, (opt.values ?? []).map((v) => h('option', { value: v, text: v, selected: v === value })))
         readers.set(opt.key, () => input.value)
-        return h('div', null, h('label', { text: opt.key }), input, h('p', { class: 'hint', text: opt.description }))
+        if (modelName && opt.key === 'effort') {
+          // Catalogs can add effort levels independently of panel releases.
+          const addLevel = (level) => {
+            if (level && ![...input.options].some(option => option.value === level)) input.add(new Option(level, level))
+          }
+          if (typeof value === 'string') {
+            addLevel(value)
+            input.value = value
+          }
+          modelListeners.push((model) => {
+            const levels = model?.effortLevels
+            levels?.forEach(addLevel)
+            for (const option of input.options) {
+              option.disabled = levels != null && option.value !== opt.default && !levels.includes(option.value)
+            }
+            if (input.selectedOptions[0]?.disabled) input.value = opt.default
+          })
+        }
+        return field(opt.label ?? opt.key, input, opt.description)
       }),
   )
+  if (modelName) modelName.onModelChange = (model) => modelListeners.forEach(update => update(model))
   return () => Object.fromEntries([...readers.entries()].map(([key, read]) => [key, read()]))
 }
 
@@ -115,11 +141,38 @@ function optionFields(box, kind, scope, currentOptions) {
  * providerDraft() 给出问哪一家：已保存的给 { id }，正在填的给整份草稿。
  */
 function modelNameField(id, value, providerDraft) {
-  const list = h('datalist', { id: `${id}-list` })
-  const input = h('input', { id, type: 'text', value: value ?? '', placeholder: '模型名，照服务商文档填，或者从接口拉取', spellcheck: false, autocomplete: 'off', list: list.id })
+  const input = h('input', { id, type: 'text', value: value ?? '', placeholder: '模型名，照服务商文档填，或者从接口拉取', spellcheck: false, autocomplete: 'off' })
+  const list = h('select', { hidden: true, 'aria-label': '从列表选择模型' })
+  let models = []
+  let revision = 0
+  const control = { input, onModelChange: null, reset() {
+    revision++
+    models = []
+    list.hidden = true
+    note.className = 'hint'
+    note.textContent = '发给接口的模型名。'
+    notifyModel()
+  } }
+  const notifyModel = () => control.onModelChange?.(models.find((m) => m.id === input.value.trim()))
+  function showChoices(filter = '') {
+    const query = filter.trim().toLowerCase()
+    const matches = models.filter((m) => m.id.toLowerCase().includes(query) || m.label?.toLowerCase().includes(query))
+    put(list, h('option', { value: '', disabled: true, selected: true, text: matches.length ? `选择模型（${matches.length}）` : '没有匹配的模型' }),
+      matches.map((m) => h('option', { value: m.id, text: m.label && m.label !== m.id ? `${m.label}（${m.id}）` : m.id })))
+    list.disabled = matches.length === 0
+  }
+  input.addEventListener('input', () => {
+    if (models.length) showChoices(input.value)
+    notifyModel()
+  })
+  list.addEventListener('change', () => {
+    input.value = list.value
+    notifyModel()
+  })
   const note = h('p', { class: 'hint', text: '发给接口的模型名。' })
   const fetchBtn = button('从接口拉取', { class: 'small' }, async () => {
-    note.className = 'hint'
+    control.reset()
+    const requested = revision
     note.textContent = '正在问接口有哪些模型…'
     let draft
     try {
@@ -130,17 +183,24 @@ function modelNameField(id, value, providerDraft) {
       return
     }
     const res = await act(fetchBtn, () => api('POST', '/providers/remote-models', draft))
+    if (requested !== revision) return
     if (!res) {
       note.textContent = '发给接口的模型名。'
     } else if (res.ok) {
-      put(list, ...res.models.map((m) => h('option', { value: m.id, label: m.label ?? '' })))
-      note.textContent = res.models.length > 0 ? `接口说有 ${res.models.length} 个模型：点输入框挑一个，或者打几个字筛。` : '接口回了一个空的列表，手填吧。'
+      models = res.models
+      notifyModel()
+      if (models.length) {
+        showChoices()
+        list.hidden = false
+      }
+      note.textContent = models.length ? '从下拉列表选择模型，或在模型名里输入关键词筛选。' : '接口回了一个空的列表，手填吧。'
     } else {
       note.className = 'error'
       note.textContent = `没拉到（${res.error.kind}${res.error.status ? `，HTTP ${res.error.status}` : ''}）：${res.error.message}。手填模型名也行。`
     }
   })
-  return { input, node: h('div', null, h('label', { for: id, text: '模型名' }), h('div', { class: 'row nowrap' }, h('div', { class: 'fill' }, input), fetchBtn), list, note) }
+  control.node = h('div', null, h('label', { for: id, text: '模型名' }), h('div', { class: 'row nowrap' }, h('div', { class: 'fill' }, input), fetchBtn), list, note)
+  return control
 }
 
 function testResultBox(res) {
@@ -161,17 +221,33 @@ function providerForm(provider) {
   const apiKey = h('input', { id: 'pf-key', type: 'password', autocomplete: 'off', placeholder: p.apiKeySet ? `已设置（${p.apiKeyMasked}），留空表示不修改` : '还没设置' })
   const headers = h('textarea', { id: 'pf-headers', class: 'mono', rows: 2, placeholder: '{"anthropic-beta": "…"}', value: p.extraHeaders ? JSON.stringify(p.extraHeaders, null, 2) : '' })
   const optionsBox = h('div', { class: 'fields field-wide' })
+  const firstOptions = h('div', { class: 'fields field-wide', hidden: true })
+  let readFirstOptions = () => ({})
   let readOptions = () => ({})
   const renderOptions = () => {
     const adapter = adapters.find((a) => a.kind === kind.value)
+    const local = kind.value.endsWith('-subscription')
+    baseUrl.required = !local
+    for (const control of [baseUrl, apiKey, headers]) {
+      control.disabled = local
+      control.parentElement.hidden = local
+    }
+    loginHint.hidden = !local
     baseUrl.placeholder = adapter ? `例如 ${adapter.baseUrlExample}` : ''
+    if (first) {
+      firstOptions.hidden = !local
+      first.onModelChange = null
+      first.reset()
+      readFirstOptions = firstOptions.hidden ? () => ({}) : optionFields(firstOptions, kind.value, 'model', {}, first)
+    }
     readOptions = optionFields(optionsBox, kind.value, 'provider', kind.value === p.kind ? p.options : undefined)
   }
   kind.addEventListener('change', renderOptions)
-  renderOptions()
+  const loginHint = h('p', { class: 'hint', text: '用运行 brain 的账号登录相应 CLI。模型名填 default 或具体型号。' })
 
   const collect = () => {
     const out = { kind: kind.value, label: label.value.trim(), baseUrl: baseUrl.value.trim(), apiKey: apiKey.value, options: readOptions() } // key 留空 = 不修改
+    if (kind.value.endsWith('-subscription')) return { ...out, baseUrl: '', apiKey: '' }
     const eh = parseJsonField(headers.value, '额外请求头')
     if (eh) out.extraHeaders = eh
     return out
@@ -190,7 +266,10 @@ function providerForm(provider) {
       saveBtn,
       () => {
         const body = collect()
-        if (first && first.input.value.trim()) body.model = first.input.value.trim()
+        if (first && first.input.value.trim()) {
+          body.model = first.input.value.trim()
+          Object.assign(body.options, readFirstOptions())
+        }
         return isNew ? api('POST', '/providers', body) : api('PUT', `/providers/${provider.id}`, body)
       },
       '已保存',
@@ -204,20 +283,23 @@ function providerForm(provider) {
       { class: 'fields' },
       field('接口类型', kind),
       field('显示名', label),
+      loginHint,
       h('div', { class: 'field-wide' }, h('label', { for: 'pf-url', text: '服务地址' }), baseUrl),
       field('API key', apiKey, '只写不读：保存后这里只显示掩码。'),
-      first ? first.node : null,
+      first ? [first.node, firstOptions] : null,
       optionsBox,
       h('div', { class: 'field-wide' }, h('label', { for: 'pf-headers', text: '额外请求头（JSON 对象，可留空）' }), headers),
     ),
     ...(isNew ? [h('p', { class: 'hint', text: '输出上限、温度、思考相关的参数是跟着模型走的：添加以后在模型上设。' })] : []),
     h('div', { class: 'row' }, saveBtn, cancelBtn),
   )
+  renderOptions()
   return form
 }
 
 /** 一个模型的表单：模型名，和跟着这个模型走的设置。 */
 function modelForm(provider, model, isNew) {
+  const local = provider.kind.endsWith('-subscription')
   const m = model ?? { name: '', label: '', options: {} }
   const form = h('form', { class: 'stack' })
   const name = modelNameField('mf2-name', m.name, () => ({ id: provider.id }))
@@ -228,7 +310,7 @@ function modelForm(provider, model, isNew) {
   const timeout = h('input', { id: 'mf2-timeout', type: 'number', min: 1, value: m.timeoutMs ? Math.round(m.timeoutMs / 1000) : '', placeholder: '默认 120' })
   const extraBody = h('textarea', { id: 'mf2-body', class: 'mono', rows: 3, placeholder: '{"reasoning_effort": "low"}', value: m.extraBody ? JSON.stringify(m.extraBody, null, 2) : '' })
   const optionsBox = h('div', { class: 'fields field-wide' })
-  const readOptions = optionFields(optionsBox, provider.kind, 'model', m.options)
+  const readOptions = optionFields(optionsBox, provider.kind, 'model', m.options, name)
   const vision = h('input', { id: 'mf2-vision', type: 'checkbox', checked: m.vision === true })
 
   const collect = () => {
@@ -263,8 +345,8 @@ function modelForm(provider, model, isNew) {
       { class: 'fields' },
       name.node,
       field('显示名', label, '同一个模型想存两份不同的设置（比如开不开思考）来对比，就靠它区分。'),
-      field('输出上限（token）', maxOut),
-      field('温度', temp),
+      local ? null : field('输出上限（token）', maxOut),
+      local ? null : field('温度', temp),
       field('超时（秒）', timeout, '想得久的模型给长一点。'),
       h(
         'div',
@@ -273,7 +355,7 @@ function modelForm(provider, model, isNew) {
         h('p', { class: 'hint', text: '开着：它要看的图（世界和草稿的简图、你传的图片）会真的发给它。关着：只给它文字说明。图比文字费得多；模型其实不收图的话，“测试连接”会报出来。' }),
       ),
       optionsBox,
-      h(
+      local ? null : h(
         'div',
         { class: 'field-wide' },
         h('label', { for: 'mf2-body', text: '额外请求参数（JSON 对象，浅合并进请求体，可留空）' }),
@@ -292,6 +374,7 @@ function modelSummary(m) {
   const parts = []
   if (m.label && m.label !== m.name) parts.push(m.name)
   if (m.vision) parts.push('能看图')
+  if (m.options?.fastMode === true) parts.push('Fast')
   if (m.maxOutputTokens) parts.push(`输出上限 ${num(m.maxOutputTokens)}`)
   if (m.temperature !== undefined) parts.push(`温度 ${m.temperature}`)
   if (m.extraBody) parts.push(`额外参数 ${Object.keys(m.extraBody).join('、')}`)
@@ -403,6 +486,7 @@ function renderModels() {
       helperUses ? badge('子思维在用', 'ok') : null,
       h('div', { class: 'grow' }, h('span', { class: 'mono', text: modelLabel(m) }), modelSummary(m) ? h('span', { class: 'muted', text: `  ${modelSummary(m)}` }) : null),
       useBtns,
+      helper ? button('子思维用这个', { class: 'small', disabled: helperUses }, (btn) => useModel(helper, p.id, m.id, btn, what)) : null,
       testBtn,
       editBtn,
       copyBtn,
@@ -432,8 +516,10 @@ function renderModels() {
       { class: 'card' },
       h('div', { class: 'provider-head' }, h('span', { class: 'name', text: p.label }), badge(kindLabel(p.kind)), h('span', { class: 'spacer' }), editBtn, delBtn),
       kv([
-        ['服务地址', h('span', { class: 'mono', text: p.baseUrl })],
-        ['API key', p.apiKeySet ? h('span', { class: 'mono', text: `已设置 ${p.apiKeyMasked}` }) : h('span', { class: 'error', text: '没设置' })],
+        ...(p.kind.endsWith('-subscription') ? [['登录方式', kindLabel(p.kind)]] : [
+          ['服务地址', h('span', { class: 'mono', text: p.baseUrl })],
+          ['API key', p.apiKeySet ? h('span', { class: 'mono', text: `已设置 ${p.apiKeyMasked}` }) : h('span', { class: 'error', text: '没设置' })],
+        ]),
       ]),
       h('div', { class: 'row models-head' }, h('h3', { class: 'spacer', text: `模型（${p.models.length}）` }), addModelBtn),
       p.models.length === 0 && !adding ? h('p', { class: 'muted', text: '这个服务商下面还没有模型。' }) : h('ul', { class: 'plain' }, p.models.map((m) => modelRow(p, m))),

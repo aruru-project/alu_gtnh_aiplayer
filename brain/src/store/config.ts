@@ -342,14 +342,19 @@ export function sanitizeProvider(raw: unknown, opts: { lenient?: boolean } = {})
   if (!/^[A-Za-z0-9_-]{1,40}$/.test(id)) throw new Error('服务商 id 不合法')
   if (!isProviderKind(raw.kind)) throw new Error(`不支持的接口类型：${String(raw.kind)}`)
   const kind = raw.kind
-  const baseUrl = str(raw.baseUrl, '').trim()
-  let url: URL
-  try {
-    url = new URL(baseUrl)
-  } catch {
-    throw new Error('服务地址不是合法的 URL')
+  const subscription = kind.endsWith('-subscription')
+  const baseUrl = subscription ? '' : str(raw.baseUrl, '').trim()
+  let defaultLabel = kind === 'claude-subscription' ? 'Claude Code' : 'Codex'
+  if (!subscription) {
+    let url: URL
+    try {
+      url = new URL(baseUrl)
+    } catch {
+      throw new Error('服务地址不是合法的 URL')
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('服务地址必须以 http:// 或 https:// 开头')
+    defaultLabel = url.host
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('服务地址必须以 http:// 或 https:// 开头')
 
   const models: ModelConfig[] = []
   const addModel = (rawModel: unknown): void => {
@@ -371,14 +376,14 @@ export function sanitizeProvider(raw: unknown, opts: { lenient?: boolean } = {})
 
   const out: StoredProvider = {
     id,
-    label: str(raw.label, '').trim().slice(0, 60) || models[0]?.name || url.host,
+    label: str(raw.label, '').trim().slice(0, 60) || models[0]?.name || defaultLabel,
     kind,
     baseUrl,
-    apiKey: str(raw.apiKey, '').trim(),
+    apiKey: subscription ? '' : str(raw.apiKey, '').trim(),
     models,
   }
   const headers = stringMap(raw.extraHeaders)
-  if (headers) out.extraHeaders = headers
+  if (headers && !subscription) out.extraHeaders = headers
   const providerKeys = providerOptionKeys(kind)
   const options = pickOptions(raw.options, (key) => providerKeys.has(key))
   if (options) out.options = options

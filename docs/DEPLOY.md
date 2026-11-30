@@ -79,9 +79,18 @@ tools/live log | grep 口令      # 首次启动打印的面板口令
 
 以后每次更新就是一句 `tools/live deploy`（可以给一个提交或标签：`tools/live deploy v0.2.0`）。出了问题 `tools/live rollback` 回到上一个。大脑的更新不用停游戏。
 
-**产线计算器随大脑一起发布。** 保留 `brain/vendor/gtnh-planner/` 的运行文件、机器目录及许可，不能只复制 `src/`。`tools/live` 和 `tools/brain` 的完整brain打包会包含它们；没有额外npm运行安装、JDK25、客户端或联网下载步骤。所需资产和hash以 `vendor/gtnh-planner/provenance.json` 为准。大脑退出会取消并回收计算worker，未完成的安全分析会保存失败记录；方案放在共用数据目录的 `production-plans/`，回滚不会自动删除。
+**产线计算器随大脑一起发布。** 保留 `brain/vendor/gtnh-planner/` 的运行文件、机器目录及许可，不能只复制 `src/`。`tools/live` 和 `tools/brain` 的完整brain打包会包含它们；计算器不需要额外的npm运行安装、JDK25、客户端或联网下载步骤。所需资产和hash以 `vendor/gtnh-planner/provenance.json` 为准。大脑退出会取消并回收计算worker，未完成的安全分析会保存失败记录；方案放在共用数据目录的 `production-plans/`，回滚不会自动删除。
 
 本地配方只在启动时加载。替换packdata后必须重启脑；规划器发现文件身份变了会报 `PACKDATA_RELOAD_REQUIRED`，不能只重新describe就把旧索引认证成新资料。计算模型的固定版本与本服实际机器仍是两层，结果不能代替现场验收。
+
+**订阅模型（Claude / ChatGPT）部署说明：**
+- **只用 API 或 Codex** 时，两个部署脚本默认跳过 npm。部署测试照常运行，需要真实 Claude SDK 的测试会跳过。
+- **Claude 订阅** 需要官方 Agent SDK 和当前平台的原生程序。先用运行服务的系统账号登录 Claude。部署脚本从目标实例的 `config.json` 读取接口列表，配置了 `claude-subscription` 就安装 SDK。正式服读取 `$AIPLAYER_LIVE_ROOT/data/config.json`，测试服读取 `brain/data/testserver/config.json`。
+- **首次启用 Claude** 时，可用 `AIPLAYER_CLAUDE_SDK=yes tools/live deploy` 提前安装。在面板保存 Claude 接口前，再次以默认的 `auto` 部署会移除 SDK 并重启大脑，即使部署的是同一提交。要在此期间保留 SDK，可以在 `tools/local.env` 设置 `AIPLAYER_CLAUDE_SDK=yes`。
+- **临时覆盖部署设置** 时，在命令前指定 `AIPLAYER_CLAUDE_SDK=yes`、`no` 或 `auto` 即可覆盖 `tools/local.env` 的值。例如，`AIPLAYER_CLAUDE_SDK=no tools/live deploy` 会省略 SDK。`tools/brain deploy` 遵循相同的优先级。
+- 安装使用发布版本的锁文件，需要 npm 源或包含该平台依赖的本机缓存。切换前，脚本加载 SDK 并离线执行原生程序的 `claude --version`。安装或校验失败会中止发布。回滚时使用旧发布目录里的依赖。
+- 从源码运行 Claude 时，在 `brain/` 执行 `npm ci --omit=dev --include=optional`。部署旧提交时，脚本仍按该提交声明的必需依赖安装。
+- **ChatGPT（Codex）订阅**用运行服务的系统账号执行 `codex login` 并选择 ChatGPT 登录。systemd 服务默认 `PATH` 只包含 Node 所在 `bin` 目录和系统目录；若 `codex` 安装在其他目录（如 `~/.local/bin`、`~/.cargo/bin`），在 `service.env` 中设置 `PATH=...` 覆盖（手写 `aiplayer-brain.service` 时在 unit 中添加 `Environment=PATH=...`）。
 
 **第一人称看图（`view_area {view:"eyes"}`）是可选运行能力。** 身体需要包含只读 `bot.snapshot`，大脑机器需要Chrome/Chromium及本地 `packdata/textures/atlas.{json,png}`；不需要Minecraft客户端或主人开着网页。可用 `AIPLAYER_VIEW_CHROME=/path/to/chrome` 指定程序，否则探测常见安装位置。缺依赖不影响大脑启动和其他工具，只有该模式报不可用；不会自动安装软件。
 
