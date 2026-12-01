@@ -21,9 +21,48 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 # behind by a shell belongs to that shell's service and is killed with it (an agent host restarting took the
 # server down that way, without a save).
 UNIT=${AIPLAYER_TEST_UNIT:-aiplayer-testserver}
+# On Windows (Git Bash) there is no systemd: the server is started detached by PowerShell and known by the pid it
+# got, kept in testserver/.pid. The java that runs GTNH 2.9 (21 or newer) is AIPLAYER_TEST_JAVA, extra JVM flags
+# AIPLAYER_TEST_JVM_ARGS.
+WINDOWS=false
+[[ ${OSTYPE:-} == msys* || ${OSTYPE:-} == cygwin* ]] && WINDOWS=true
+JAVA=${AIPLAYER_TEST_JAVA:-$(command -v java || true)}
+# The first python that runs (on Windows "python3" can be the store's placeholder, which does not).
+PYTHON=
+for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null && "$candidate" -c "" 2>/dev/null; then PYTHON=$(command -v "$candidate"); break; fi
+done
+rcon() { "$PYTHON" "$ROOT/tools/rcon.py" --port "$RCON_PORT" --password-file "$TS/.rcon-password" "$@"; }
 
-pid() { local p; p=$(systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null || true); [[ -n $p && $p != 0 ]] && echo "$p" || true; }
-running() { systemctl --user is-active --quiet "$UNIT"; }
+if $WINDOWS; then
+    # The pid is trusted only while that process is a java carrying this instance's marker (-Daiplayer.testserver=
+    # its folder): Windows reuses pids, and the live server's java looks the same otherwise.
+    MARKER="-Daiplayer.testserver=$(cygpath -w "$TS")"
+    pid() {
+        local p; p=$(cat "$TS/.pid" 2>/dev/null || true)
+        [[ $p =~ ^[0-9]+$ ]] || return 0
+        local cmd; cmd=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter 'ProcessId=$p').CommandLine" </dev/null 2>/dev/null | tr -d '\r')
+        [[ $cmd == *"$MARKER"* ]] && echo "$p" || true
+    }
+    running() { [[ -n $(pid) ]]; }
+else
+    pid() { local p; p=$(systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null || true); [[ -n $p && $p != 0 ]] && echo "$p" || true; }
+    running() { systemctl --user is-active --quiet "$UNIT"; }
+fi
+
+# Copies the pack from the source instance, leaving out its world and everything kept per world.
+copy_pack() {
+    if command -v rsync >/dev/null; then
+        rsync -a \
+            --exclude '/World*' --exclude '/world*' --exclude '/logs' --exclude '/backups' --exclude '/journeymap' \
+            --exclude '/visualprospecting' --exclude '/crash-reports' --exclude '/manager-jvm.conf' \
+            --exclude '/.gtnh-version' --exclude '/usercache.json' --exclude '/usernamecache.json' \
+            --exclude '/mods/aiplayer*.jar' --exclude '/serverutilities/server' --exclude '/config/aiplayer/bridge-token.txt' \
+            "$SOURCE/" "$TS/"
+        return
+    fi
+    "$PYTHON" "$ROOT/tools/copy-pack.py" "$SOURCE" "$TS"
+}
 
 setup() {
     [[ ! -e $TS ]] || die "testserver/ already exists"
@@ -31,12 +70,7 @@ setup() {
     [[ -d $SOURCE/mods ]] || die "source instance not found: $SOURCE"
     mkdir "$TS"
     # World data, logs and per-world caches stay behind; everything else is static pack content.
-    rsync -a \
-        --exclude '/World*' --exclude '/logs' --exclude '/backups' --exclude '/journeymap' \
-        --exclude '/visualprospecting' --exclude '/crash-reports' --exclude '/manager-jvm.conf' \
-        --exclude '/.gtnh-version' --exclude '/usercache.json' --exclude '/usernamecache.json' \
-        --exclude '/mods/aiplayer*.jar' \
-        "$SOURCE/" "$TS/"
+    copy_pack
     local props="$TS/server.properties" pass
     pass=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
     sed -i -E \
@@ -45,9 +79,12 @@ setup() {
         -e "s/^rcon\.password=.*/rcon.password=$pass/" \
         -e "s/^enable-rcon=.*/enable-rcon=true/" \
         -e "s/^motd=.*/motd=AI player test instance/" \
+        -e "s/^white-list=.*/white-list=false/" \
+        -e "s/^level-name=.*/level-name=world/" \
         "$props"
     # The pack's own server.properties ends without a newline: what is appended must not join its last line.
     [[ -z $(tail -c1 "$props") ]] || echo >>"$props"
+    grep -q '^server-port=' "$props" || echo "server-port=$GAME_PORT" >>"$props"
     grep -q '^enable-rcon=' "$props" || echo "enable-rcon=true" >>"$props"
     grep -q '^rcon.port=' "$props" || echo "rcon.port=$RCON_PORT" >>"$props"
     grep -q '^rcon.password=' "$props" || echo "rcon.password=$pass" >>"$props"
@@ -71,10 +108,28 @@ install() {
 start() {
     [[ -d $TS/mods ]] || die "run setup first"
     running && die "already running (pid $(pid))"
+    # An instance set up before the pack copy left the token behind still has the live server's: the body makes a
+    # new one when there is none.
+    if [[ -n $SOURCE && -f $TS/config/aiplayer/bridge-token.txt ]] &&
+        cmp -s "$TS/config/aiplayer/bridge-token.txt" "$SOURCE/config/aiplayer/bridge-token.txt"; then
+        rm -f "$TS/config/aiplayer/bridge-token.txt"
+        printf 'removed the bridge token copied from %s: the test instance makes its own\n' "$SOURCE"
+    fi
     cd "$TS"
     mkdir -p logs
     : >console.log
     rm -f .pid
+    [[ -n $JAVA ]] || die "no java: set AIPLAYER_TEST_JAVA"
+    if $WINDOWS; then
+        : >console.err.log
+        local args="'$MARKER','-Xms$MEMORY','-Xmx$MEMORY','-Dfml.readTimeout=180','-Dfml.queryResult=confirm','-Duser.language=en'"
+        local extra
+        for extra in ${AIPLAYER_TEST_JVM_ARGS:-}; do args+=",'$extra'"; done
+        args+=",'@java9args.txt','-jar','lwjgl3ify-forgePatches.jar','nogui'"
+        # PowerShell writes the pid itself: the server inherits PowerShell's output handles, so reading that output
+        # through a pipe would wait for the server to exit.
+        powershell -NoProfile -Command "\$p = Start-Process -FilePath '$(cygpath -w "$JAVA")' -ArgumentList $args -WorkingDirectory '$(cygpath -w "$TS")' -WindowStyle Hidden -RedirectStandardOutput console.log -RedirectStandardError console.err.log -PassThru; [IO.File]::WriteAllText('$(cygpath -w "$TS")\.pid', [string]\$p.Id)" </dev/null >/dev/null 2>&1
+    else
     systemctl --user reset-failed "$UNIT" 2>/dev/null || true
     # SIGTERM makes the server save and stop; it gets two minutes for that before systemd kills it.
     systemd-run --user --quiet --collect --unit="$UNIT" --description="GTNH AI player test server" \
@@ -83,6 +138,7 @@ start() {
         -p TimeoutStopSec=120 \
         "$(command -v java)" "-Xms$MEMORY" "-Xmx$MEMORY" -Dfml.readTimeout=180 -Dfml.queryResult=confirm \
         @java9args.txt -jar lwjgl3ify-forgePatches.jar nogui
+    fi
     local waited=0 limit=${1:-600}
     while ((waited < limit)); do
         # "Done" comes before the mods' own start-up work; with the mod installed the server is only usable
@@ -92,7 +148,7 @@ start() {
             printf 'started in %ss (pid %s)\n' "$waited" "$(pid)"
             return
         fi
-        running || { tail -30 console.log; die "server exited during startup"; }
+        running || { tail -30 console.log; [[ -s console.err.log ]] && tail -30 console.err.log; die "server exited during startup"; }
         sleep 2; waited=$((waited + 2))
     done
     die "startup not finished after ${limit}s (still running, see testserver/console.log)"
@@ -100,10 +156,18 @@ start() {
 
 stop() {
     running || { echo "not running"; return; }
-    "$ROOT/tools/rcon.py" --port "$RCON_PORT" --password-file "$TS/.rcon-password" stop >/dev/null 2>&1 || true
+    rcon stop >/dev/null 2>&1 || true
     local waited=0
     while running && ((waited < 90)); do sleep 1; waited=$((waited + 1)); done
-    if running; then systemctl --user stop "$UNIT"; echo "stopped by systemd after timeout"; else echo "stopped"; fi
+    if ! running; then echo "stopped"
+    elif $WINDOWS; then
+        # Looked up once: the pid is checked against the marker, then that same pid is killed.
+        local p; p=$(pid)
+        # It may have exited in between: that is not a failure of stop.
+        if [[ -n $p ]]; then taskkill //PID "$p" //F >/dev/null 2>&1 || true; fi
+        echo "killed after timeout (no save)"
+    else systemctl --user stop "$UNIT"; echo "stopped by systemd after timeout"; fi
+    if $WINDOWS && ! running; then rm -f "$TS/.pid"; fi
 }
 
 case ${1:-help} in
@@ -113,7 +177,7 @@ case ${1:-help} in
     stop) stop ;;
     restart) stop; shift; start "$@" ;;
     status) if running; then echo "running (pid $(pid))"; else echo "stopped"; fi ;;
-    rcon) shift; exec "$ROOT/tools/rcon.py" --port "$RCON_PORT" --password-file "$TS/.rcon-password" "$@" ;;
+    rcon) shift; rcon "$@" ;;
     log) exec tail -n "${2:-40}" "$TS/console.log" ;;
     *) echo "usage: tools/testserver setup|install|start [timeout]|stop|restart|status|rcon <cmd...>|log [n]" ;;
 esac

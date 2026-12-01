@@ -236,6 +236,10 @@ export interface Box {
   name?: string
   kind?: string
   attached?: { x: number; y: number; z: number; name: string; kind: string }[]
+  /** 几个方块共用一个物品栏（同颜色的末影箱）：身体一次查询只报第一个 */
+  shared?: string
+  /** 在别的世界里（网络经量子桥读到的）：只在 world.stock 里报，带着 dim */
+  dim?: number
   items: { id: string; meta: number; count: number }[]
 }
 
@@ -288,7 +292,7 @@ export function installBase(game: FakeGame, init: { boxes?: Box[]; machines?: un
   }
   game.handlers['world.find'] = (p) => (world.tables && within(p, { x: 8, y: 64, z: -4 }, 24) ? { matches: [{ x: 8, y: 64, z: -4, id: 'TConstruct:CraftingStation', meta: 0, dist: 3 }], total: 1 } : { matches: [], total: 0 })
   game.handlers['world.containers'] = (p) => {
-    const all = world.boxes.filter((b) => within(p, b, 16)).map((b) => ({ x: b.x, y: b.y, z: b.z, id: b.id ?? 'minecraft:chest', name: b.name ?? 'Chest', ...(b.kind ? { kind: b.kind } : {}), ...(b.attached ? { attached: b.attached } : {}), slots: 27, usedSlots: b.items.length, items: b.items.map((i) => ({ ...i, name: en(i.id, i.meta) })) }))
+    const all = world.boxes.filter((b) => b.dim === undefined && within(p, b, 16)).map((b) => ({ x: b.x, y: b.y, z: b.z, id: b.id ?? 'minecraft:chest', name: b.name ?? 'Chest', ...(b.kind ? { kind: b.kind } : {}), ...(b.attached ? { attached: b.attached } : {}), ...(b.shared ? { shared: b.shared } : {}), slots: 27, usedSlots: b.items.length, items: b.items.map((i) => ({ ...i, name: en(i.id, i.meta) })) }))
     const offset = Number(p.offset ?? 0)
     return { containers: all.slice(offset, offset + Number(p.limit ?? 40)), total: all.length, offset }
   }
@@ -296,11 +300,13 @@ export function installBase(game: FakeGame, init: { boxes?: Box[]; machines?: un
     containersLookedInto: world.boxes.length,
     items: (p.items as { id?: string; meta?: number; ore?: string }[]).map((q) => {
       const fits = (i: { id: string; meta: number }): boolean => (q.ore !== undefined ? ((info.get(`${i.id}/${i.meta}`) as { ores?: string[] } | undefined)?.ores ?? []).includes(q.ore) : i.id === q.id && (q.meta === undefined || i.meta === q.meta))
+      const sharedSeen = new Set<string>()
       const places = world.boxes
         .filter((b) => within(p, b, 32))
+        .filter((b) => b.shared === undefined || (!sharedSeen.has(b.shared) && sharedSeen.add(b.shared) !== undefined))
         .map((b) => ({ b, found: b.items.filter(fits) }))
         .filter((x) => x.found.length > 0)
-        .map(({ b, found }) => ({ x: b.x, y: b.y, z: b.z, container: b.name ?? 'Chest', count: found.reduce((n, i) => n + i.count, 0), ...(q.ore !== undefined || q.meta === undefined ? { items: found.map((i) => ({ ...i, name: en(i.id, i.meta) })) } : {}) }))
+        .map(({ b, found }) => ({ x: b.x, y: b.y, z: b.z, container: b.name ?? 'Chest', ...(b.shared ? { shared: b.shared } : {}), ...(b.dim !== undefined ? { dim: b.dim } : {}), count: found.reduce((n, i) => n + i.count, 0), ...(q.ore !== undefined || q.meta === undefined ? { items: found.map((i) => ({ ...i, name: en(i.id, i.meta) })) } : {}) }))
         .sort((a, b) => b.count - a.count)
       return { ...q, total: places.reduce((n, pl) => n + pl.count, 0), places: places.slice(0, 6) }
     }),

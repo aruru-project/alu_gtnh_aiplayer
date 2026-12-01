@@ -343,16 +343,47 @@ export interface ContainerInfo {
   machineSlots?: { inputs?: number; inputsUsed?: number; outputs?: number; outputsUsed?: number; slots?: number; slotsUsed?: number; circuit?: number }
   slots?: number
   usedSlots?: number
-  /** 按物品合并，最多列 world.containers 的 kinds 种（默认 60）；还有没列的时带 moreKinds。 */
-  items?: Item[]
+  /**
+   * 按物品合并，最多列 world.containers 的 kinds 种（默认 60）；还有没列的时带 moreKinds。
+   * ME 终端：items 是网络列着的东西（玩家在终端里看到的）。own 是这一样里在网络自己的存储（存储元件，加上没有方块读得到的部分：别的世界的、身体读不了的）里的个数；
+   *   没有 own 时全算自己的。其余的在存储总线对着的箱子、抽屉、桶或别的网络里：它们各有各的条目（这份答案里，或者拿它们算在范围里的那份答案里）。
+   * me_network：经接口读到的网络，它的终端不在这份答案里；items 是它自己存储里的东西（个数都是自己的，没有 own）。
+   */
+  items?: (Item & { own?: number })[]
   moreKinds?: number
   /**
    * 没有：普通容器。"drawers"：抽屉（Storage Drawers），items 的 count 是抽屉里真实的数量，slots 是抽屉格数。
    * "drawer_controller"：抽屉管理器，自己不装东西，drawers 是它管着几个抽屉方块。"machine"：GregTech 机器。
-   * "me_terminal"：ME 网络（Applied Energistics）的一个终端，items 是它那个网络里存着的东西（真实数量），没有 slots。
+   * "me_terminal"：ME 网络（Applied Energistics）的一个终端，items 是它那个网络里存着的东西（真实数量），没有 slots。终端不是存放点，是读存放点的办法。
+   * "me_network"：经接口读到的网络，终端不在这份答案里：x,y,z 是读它的那个网络的终端（network 是它的名字，through 是读它的网络的名字），在那里 withdraw。
+   *   items 是它自己存储里的东西，它的键和它自己终端的一样（me:<network>）。
+   * "deep_storage"：只装一种东西的大容量存储（JABBA 更好的桶、GregTech 超级箱 / 量子箱等），items 的 count 是真实存量，capacity 是一共能装多少。
    */
-  kind?: 'drawers' | 'drawer_controller' | 'machine' | 'me_terminal' | (string & {})
+  kind?: 'drawers' | 'drawer_controller' | 'machine' | 'me_terminal' | 'me_network' | 'deep_storage' | (string & {})
+  /** me_network：读它的那个网络的名字（x,y,z 是那个网络的终端）。 */
+  through?: string
+  /**
+   * 存储总线（能读东西的、在工作的）对着这个方块的 ME 网络（名字），按方块四周的总线定，哪份答案报它都一样。
+   * 它的东西在那些网络的终端里也看得到，从那里也取得出来。
+   */
+  readBy?: string[]
+  /**
+   * 不在查询范围里：这里列出的某个网络的存储总线对着它（也不在 areas 里，没有别的答案会列它），列出来是为了按它自己算。
+   * 只想要范围里的方块（找机器）时跳过这些；radius 0 时不会有。
+   */
+  outOfRange?: boolean
+  /**
+   * 在别的世界（维度）里：网络跨世界（量子桥）读到的。共用物品栏按它的 shared 键和这里的同一个只算一次；
+   * 别的方块按维度加位置算一处（和这个世界里同位置的方块不是一处）。
+   */
+  dim?: number
+  /** me_terminal：这个网络经接口读到的网络太多，没有一一跟下去；那些网络自己存的东西在终端列表里，却没有单独列出。 */
+  moreNetworks?: boolean
   drawers?: number
+  /** 几个方块打开的是同一个物品栏（同主人同颜色的末影箱、用调音叉连起来的 JABBA 末影桶）：它们的 shared 一样，里面的东西只算一次。 */
+  shared?: string
+  /** deep_storage：一共能装多少个。 */
+  capacity?: number
   /** ME 终端：它在这个方块的哪个面上（down/up/north/south/west/east）。 */
   side?: string
   /** ME 终端：false 是黑的（没电、没频道），这时 items 是空的，不代表网络里没东西。 */
@@ -367,6 +398,8 @@ export interface ContainerInfo {
   attached?: AttachedBlock[]
   /** 抽屉：管着它的抽屉管理器。 */
   controller?: BlockPos
+  /** 抽屉管理器的从属方块（kind 是 drawer_controller）：它连着的那个管理器，打开的是同一批抽屉。 */
+  slaveOf?: BlockPos
   /** 它各个面上的覆盖板，和能装东西的覆盖板里装着什么。 */
   covers?: Cover[]
   /** 它的流体罐里现在有什么。 */
@@ -681,11 +714,31 @@ export interface StockPlace {
   /**
    * "cover"：东西在这个方块某个面的覆盖板里（cover 是覆盖板的名字，side 是哪个面），不在它自己的格子里。
    * "me_terminal"：东西在 ME 网络里，从这个位置的终端取（side 是终端在哪个面，network 是哪个网络）。
+   *   count 是网络自己存储里的：存储元件，加上没有方块读得到的部分（别的世界的、身体读不了的）。
+   *   存储总线对着的箱子、抽屉、桶、别的网络不在里面：它们是各自的存放点。
    */
-  kind?: 'drawers' | 'cover' | 'me_terminal' | (string & {})
+  kind?: 'drawers' | 'deep_storage' | 'cover' | 'me_terminal' | (string & {})
   cover?: string
   side?: string
   network?: string
+  /** me_terminal：这个网络在这份答案里没有终端，是经接口被 through 这个网络读到的；x,y,z 是那个网络的终端，在那里 withdraw_items。 */
+  through?: string
+  /** 同一个物品栏（同主人同颜色的末影箱、连起来的末影桶）：一次查询里只报第一个，几次查询合起来时按它只算一次。 */
+  shared?: string
+  /**
+   * 存储总线（能读东西的、在工作的）对着这个方块的 ME 网络（名字），按方块四周的总线定：它的东西在那些网络的终端里也有，从那里也取得出来。
+   * 可以在查询范围之外（网络读到、而 areas 里也没有的方块），这时一定带着它。
+   * 保证：别的答案也可能报的存放点（任何 me:、shared:、带 readBy 的、查询自己范围之外的）一定列出来，不会折进 morePlaces；
+   * 所以几次答案合起来就是每个键留第一个、重复的个数从各次 total 的和里减掉。
+   */
+  readBy?: string[]
+  /**
+   * 在别的世界（维度）里：网络跨世界（量子桥）读到的。共用物品栏按它的 shared 键和这里的同一个只算一次；
+   * 别的方块按维度加位置算一处（和这个世界里同位置的方块不是一处）。
+   */
+  dim?: number
+  /** me_terminal：这个网络经接口读到的网络太多，没有一一跟下去；那些网络自己存的东西在终端列表里，却没有单独列出。 */
+  moreNetworks?: boolean
   count: number
   /** 按矿辞名或不带 meta 查时：这一处具体是哪几种（可以直接拿去 withdraw）。 */
   items?: Item[]
@@ -697,7 +750,7 @@ export interface StockResult {
     meta?: number
     ore?: string
     total: number
-    /** 数量多的在前，最多 6 处。 */
+    /** 数量多的在前：最多 6 处普通的，另加别的答案也可能报的全部（见 StockPlace.readBy）。 */
     places?: StockPlace[]
     morePlaces?: number
   }[]
@@ -970,6 +1023,20 @@ export interface TaskList {
   queue?: TaskInfo[]
   /** 最近结束的 10 个，新的在前。 */
   recent?: TaskInfo[]
+}
+
+/**
+ * world.stock / world.containers 的 areas：几次查询的答案要合起来时，合起来盖住的那几块（每块是 x1,y1,z1 到 x2,y2,z2 的盒子，同一个世界）。
+ * 在其中一块里、却不在这次查询自己范围里的方块，留给把它放在范围里的那份答案。
+ * 不给时就是这次查询自己的范围。
+ */
+export interface StockArea {
+  x1: number
+  y1: number
+  z1: number
+  x2: number
+  y2: number
+  z2: number
 }
 
 /** world.find / world.containers / world.entities 的中心：一个坐标，或者“某个 bot 站的位置”。 */

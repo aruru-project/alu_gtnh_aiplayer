@@ -166,8 +166,9 @@ public final class BridgeApi {
                 c[0],
                 c[1],
                 c[2],
-                Math.max(1, J.i(p, "radius", 32)),
-                wanted);
+                Math.max(0, J.i(p, "radius", 32)),
+                wanted,
+                areas(p));
         });
         bridge.register(
             "blueprint.list",
@@ -218,7 +219,8 @@ public final class BridgeApi {
                 Math.max(0, J.i(p, "radius", 12)),
                 Math.max(0, J.i(p, "offset", 0)),
                 Math.max(1, Math.min(100, J.i(p, "limit", 40))),
-                Math.max(1, Math.min(2000, J.i(p, "kinds", 60))));
+                Math.max(1, Math.min(2000, J.i(p, "kinds", 60))),
+                areas(p));
         });
         bridge.register(
             "world.drawers",
@@ -475,6 +477,27 @@ public final class BridgeApi {
 
     private static void requireQuestBook() {
         if (!Quests.present()) throw RpcException.notFound("this server has no quest book (BetterQuesting)");
+    }
+
+    /**
+     * The "areas" of a stock or containers query: the boxes (x1,y1,z1 to x2,y2,z2) that the answers put together
+     * with this one cover. A store an ME network's bus reaches inside one of them but outside this query's range is
+     * left to the answer whose range holds it. Null when none are given: then it is the query's own range.
+     */
+    private static List<int[]> areas(JsonObject p) {
+        JsonArray a = J.array(p, "areas");
+        if (a == null) return null;
+        if (a.size() > 256) throw RpcException.badRequest("areas lists at most 256 boxes");
+        List<int[]> out = new java.util.ArrayList<>();
+        for (com.google.gson.JsonElement e : a) {
+            if (!e.isJsonObject()) throw RpcException.badRequest("each area is a box: x1, y1, z1, x2, y2, z2");
+            JsonObject b = e.getAsJsonObject();
+            int x1 = J.reqInt(b, "x1"), y1 = J.reqInt(b, "y1"), z1 = J.reqInt(b, "z1");
+            int x2 = J.reqInt(b, "x2"), y2 = J.reqInt(b, "y2"), z2 = J.reqInt(b, "z2");
+            out.add(new int[] { Math.min(x1, x2), Math.min(y1, y2), Math.min(z1, z2), Math.max(x1, x2), Math.max(y1, y2),
+                Math.max(z1, z2) });
+        }
+        return out;
     }
 
     /** The world a request is about: its dim, else the world of the bot it names, else the overworld. */

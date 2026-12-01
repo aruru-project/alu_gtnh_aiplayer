@@ -37,6 +37,11 @@ export interface Pieces {
   box: Box3
 }
 
+/** 以 at 为中心、每个方向 radius 格的立方体（身体一次查询看的那一块）。 */
+export function cube(at: { x: number; y: number; z: number }, radius: number): Box3 {
+  return { x1: at.x - radius, y1: at.y - radius, z1: at.z - radius, x2: at.x + radius, y2: at.y + radius, z2: at.z + radius }
+}
+
 /** 一条轴上从 lo 到 hi 切成每段 2r+1 格：各段的中心。段数凑不整时，多出来的那点两头各分一半。 */
 function axis(lo: number, hi: number, r: number): number[] {
   const side = 2 * r + 1

@@ -6,7 +6,7 @@
 
 import { BridgeError } from '../bridge/protocol.ts'
 import type { BlockPos, StockQuery, StockResult } from '../bridge/protocol.ts'
-import { formatItemSearch, formatMachines, formatRecipes, formatStock, itemKey, nameOf, tankText } from './format.ts'
+import { formatItemSearch, formatMachines, formatRecipes, formatStock, itemKey, mergeStockPlaces, nameOf, tankText } from './format.ts'
 import type { OtherMachineLine } from './format.ts'
 import { carried, craftGrid, findItemLocal, findRecipesLocal, findTables, findUsesLocal, fitsPocketGrid, fluidInside, isHandCraft, isMachineWay, otherMachines, processPlan, quantity, whereItStands } from './recipe-book.ts'
 import type { Carried } from './recipe-book.ts'
@@ -31,6 +31,11 @@ export const MACHINES_MAX_RADIUS = 64
 /** find_in_storage 看整个基地时，四个查询点各往斜方向错开这么多格。 */
 /** 看一大片时，文字里每样东西列最多的这么几处（data 里是全的）。 */
 const STOCK_PLACES_SHOWN = 6
+
+/** 文字里每样东西列最多的几处（data 里是全的）：一个网络的总线对着一整墙抽屉时，身体把它们全列出来。 */
+function fewPlaces(res: StockResult): StockResult {
+  return { ...res, items: (res.items ?? []).map((it) => ({ ...it, places: (it.places ?? []).slice(0, STOCK_PLACES_SHOWN), ...((it.places ?? []).length > STOCK_PLACES_SHOWN || it.morePlaces ? { morePlaces: (it.morePlaces ?? 0) + Math.max(0, (it.places ?? []).length - STOCK_PLACES_SHOWN) } : {}) })) }
+}
 /** 身体不认识的机器是从容器里认出来的，容器一次最多看 32 格。 */
 const OTHER_MACHINES_RADIUS = 32
 export const MACHINES_MAX_LIMIT = 60
@@ -167,36 +172,26 @@ export const findInStorage: Tool = {
       if (!where) return fail(`${ctx.botName} is not in the game world, so there is no "around you" to look at: give "at".`)
       const started = Date.now()
       const cut = pieces(where.spot, radius, STOCK_MAX_RADIUS)
-      const answers = await eachPiece(cut.centers, (center) => ctx.bridge.worldStock(center, { items: wanted, radius: STOCK_MAX_RADIUS }))
+      // areas：合起来盖住的整片，在整片里却不在这一块自己范围里的方块留给把它放在范围里的那一块
+      const answers = await eachPiece(cut.centers, (center) => ctx.bridge.worldStock(center, { items: wanted, radius: STOCK_MAX_RADIUS, areas: [cut.box] }))
       const merged: StockResult = {
         containersLookedInto: answers.reduce((n, a) => n + (a.containersLookedInto ?? 0), 0),
         items: wanted.map((q, n) => {
-          // 同一个方块自己的格子和它各个面上的覆盖板是不同的存放点
-          const places = new Map<string, NonNullable<NonNullable<StockResult['items']>[number]['places']>[number]>()
-          // 一个 ME 网络的终端可以分在好几块里：每块都把这个网络算了一遍，这里只留一处，多算的从合计里减掉
-          let twice = 0
-          for (const a of answers) {
-            for (const place of a.items?.[n]?.places ?? []) {
-              const key = place.kind === 'me_terminal' && typeof place.network === 'string' ? `me:${place.network}` : `${place.x},${place.y},${place.z},${place.kind === 'cover' ? (place.side ?? '') : ''}`
-              if (key.startsWith('me:') && places.has(key)) twice += place.count
-              else places.set(key, place)
-            }
-          }
-          const listed = [...places.values()].sort((x, y) => y.count - x.count)
-          const total = answers.reduce((sum, a) => sum + (a.items?.[n]?.total ?? 0), 0) - twice
+          // 同一个存放点（网络、共用物品栏、被几块都读到的方块）可以出现在好几块里：按键只算一次，多算的从合计里减掉
+          const { places, dropped } = mergeStockPlaces(answers.map((a) => a.items?.[n]?.places))
+          const listed = places.sort((x, y) => y.count - x.count)
+          const total = answers.reduce((sum, a) => sum + (a.items?.[n]?.total ?? 0), 0) - dropped
           // 每一块最多列几处：没列出来的照实带上
           const more = answers.reduce((sum, a) => sum + (a.items?.[n]?.morePlaces ?? 0), 0)
           return { ...q, total: Math.max(total, listed.reduce((sum, p) => sum + p.count, 0)), places: listed, ...(more > 0 ? { morePlaces: more } : {}) }
         }),
       }
-      // 文字里每样东西列最多的几处（data 里是全的）
-      const shown: StockResult = { ...merged, items: merged.items!.map((it) => ({ ...it, places: (it.places ?? []).slice(0, STOCK_PLACES_SHOWN), ...((it.places ?? []).length > STOCK_PLACES_SHOWN || it.morePlaces ? { morePlaces: (it.morePlaces ?? 0) + Math.max(0, (it.places ?? []).length - STOCK_PLACES_SHOWN) } : {}) })) }
-      return { content: formatStock(shown, radius, { of: where.of, hint: '', looked: `looked ${piecesText(cut, Date.now() - started)}` }), data: merged }
+      return { content: formatStock(fewPlaces(merged), radius, { of: where.of, hint: '', looked: `looked ${piecesText(cut, Date.now() - started)}` }), data: merged }
     }
     const from = await lookFrom(ctx, i.at)
     const res = await ctx.bridge.worldStock(from.center, { items: wanted, radius })
     // data：给程序用的原样结果（每样东西的 total 和 places）
-    return { content: formatStock(res, radius, from), data: res }
+    return { content: formatStock(fewPlaces(res), radius, from), data: res }
   },
 }
 
@@ -301,7 +296,8 @@ export const findMachines: Tool = {
       try {
         const seen = await ctx.bridge.worldContainers(from.center, { radius: Math.min(radius, OTHER_MACHINES_RADIUS), limit: 100 })
         const word = name?.toLowerCase()
-        others = otherMachines(seen.containers ?? [], asked.machines ?? [], book, ctx.packdata?.items)
+        // 网络的存储总线读到的范围外的方块不算“这里的”机器
+        others = otherMachines((seen.containers ?? []).filter((c) => !c.outOfRange), asked.machines ?? [], book, ctx.packdata?.items)
           .map((o) => ({ ...o, wayNames: o.ways.map((key) => wayName(key) ?? key) }))
           .filter((o) => word === undefined || `${o.name ?? ''}\n${nameOf(o.item) ?? ''}\n${o.wayNames.join('\n')}`.toLowerCase().includes(word))
       } catch (e) {

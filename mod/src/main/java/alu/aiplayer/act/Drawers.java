@@ -99,6 +99,29 @@ public final class Drawers {
             .equals(PKG + "block.tile.TileEntityController");
     }
 
+    /**
+     * A controller slave: a block that opens the drawers of the controller it is joined to, as the controller does.
+     * It holds nothing itself either.
+     */
+    public static boolean isSlave(TileEntity te) {
+        return te != null && te.getClass()
+            .getName()
+            .equals(PKG + "block.tile.TileEntitySlave");
+    }
+
+    /** The controller a slave is joined to; null when it is joined to none or that cannot be told. */
+    public static TileEntity controllerOfSlave(TileEntity slave) {
+        if (!isSlave(slave)) return null;
+        try {
+            Object c = slave.getClass()
+                .getMethod("getController")
+                .invoke(slave);
+            return c instanceof TileEntity ? (TileEntity) c : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private static int coordinate(Object coord, String axis) throws Exception {
         // The class is not public, so its public getters have to be opened up before they can be called.
         java.lang.reflect.Method m = coord.getClass()

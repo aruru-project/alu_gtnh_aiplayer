@@ -64,7 +64,7 @@ public final class Machines {
         return usable;
     }
 
-    private static Object meta(TileEntity te) {
+    static Object meta(TileEntity te) {
         if (te == null || !available() || !baseClass.isInstance(te)) return null;
         try {
             return metaOf.invoke(te);

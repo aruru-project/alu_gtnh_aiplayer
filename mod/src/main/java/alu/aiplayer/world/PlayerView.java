@@ -112,8 +112,9 @@ public final class PlayerView {
         o.addProperty("meta", w.getBlockMetadata(x, y, z));
         String machine = Machines.name(te);
         o.addProperty("name", machine != null ? machine : WorldQueries.blockName(b, w.getBlockMetadata(x, y, z)));
-        if (Drawers.isController(te)) o.addProperty("kind", "drawer_controller");
+        if (Drawers.isController(te) || Drawers.isSlave(te)) o.addProperty("kind", "drawer_controller");
         else if (Drawers.is(te)) o.addProperty("kind", "drawers");
+        else if (alu.aiplayer.act.DeepStorage.is(te)) o.addProperty("kind", "deep_storage");
         else if (machine != null) o.addProperty("kind", "machine");
         else if (alu.aiplayer.act.MeNetworks.isTerminalHost(te)) o.addProperty("kind", "me_terminal");
         else if (te instanceof IInventory) o.addProperty("kind", "container");

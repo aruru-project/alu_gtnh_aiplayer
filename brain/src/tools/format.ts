@@ -28,6 +28,7 @@ import type {
   RecipeIngredient,
   ScanResult,
   ServerInfo,
+  StockPlace,
   StockResult,
   Tank,
   TaskInfo,
@@ -496,12 +497,53 @@ export function formatServerInfo(info: ServerInfo, botName: string, botDim: numb
   return lines.join('\n')
 }
 
+export const SHARED_NOTE = 'one inventory shared with the blocks linked to it, such as ender chests of the same colours or linked ender barrels: what it holds is counted once, at one of them'
+
+/**
+ * 几次 world.stock 的答案合起来时，同一个存放点认作同一个的键：同一个 ME 网络、同一个共用物品栏（末影箱、连起来的末影桶）各算一处；
+ * 其余按位置，同一个方块自己的格子和它各个面上的覆盖板是不同的存放点。
+ */
+/** 一个网络经接口读到的网络太多、没有一一跟下去时的说明。 */
+export const MORE_NETWORKS_NOTE = 'this network reads more ME networks through interfaces than were followed: what those keep is in its terminal list but not counted separately here'
+
+export function stockPlaceKey(place: StockPlace): string {
+  if (place.kind === 'me_terminal' && typeof place.network === 'string') return `me:${place.network}`
+  if (place.kind !== 'cover' && typeof place.shared === 'string') return `shared:${place.shared}`
+  const at = `${place.x},${place.y},${place.z},${place.kind === 'cover' ? (place.side ?? '') : ''}`
+  // 别的世界里的方块：和这个世界里同位置的不是一处
+  return place.dim !== undefined ? `${place.dim}@${at}` : at
+}
+
+/**
+ * 几次 world.stock 里同一样东西的存放点合成一份，每份东西只算一次：按 stockPlaceKey 取并集，同一个键只留第一处；
+ * 留下那处的 readBy 是各处 readBy 的并集；
+ * dropped：重复的那些处的 count 之和（各次答案的 total 加起来以后要减掉的）。
+ */
+export function mergeStockPlaces(lists: readonly (readonly StockPlace[] | undefined)[]): { places: StockPlace[]; dropped: number } {
+  const places = new Map<string, StockPlace>()
+  let dropped = 0
+  for (const list of lists) {
+    for (const place of list ?? []) {
+      const key = stockPlaceKey(place)
+      const kept = places.get(key)
+      if (!kept) {
+        places.set(key, place)
+        continue
+      }
+      dropped += place.count
+      const readBy = [...new Set([...(kept.readBy ?? []), ...(place.readBy ?? [])])]
+      if (readBy.length > (kept.readBy?.length ?? 0)) places.set(key, { ...kept, readBy })
+    }
+  }
+  return { places: [...places.values()], dropped }
+}
+
 export function formatContainer(c: ContainerInfo, itemLimit: number): string {
   // 抽屉（Storage Drawers）标出来：它的“格”是抽屉格，数量是真实库存，一格可以上万
   const drawers = c.kind === 'drawers' || c.kind === 'drawer_controller'
   // ME 终端（Applied Energistics）：电缆某个面上的一个部件，列的是它那个网络里存着的东西，没有格子
   const terminal = c.kind === 'me_terminal'
-  const kind = c.kind === 'drawers' ? ' [drawers]' : c.kind === 'drawer_controller' ? ' [drawer controller]' : terminal ? ` [ME terminal${c.side ? ` on the ${c.side} face` : ''}]` : c.kind ? ` [${c.kind}]` : ''
+  const kind = c.kind === 'drawers' ? ' [drawers]' : c.kind === 'drawer_controller' ? ' [drawer controller]' : c.kind === 'deep_storage' ? ' [bulk storage]' : terminal ? ` [ME terminal${c.side ? ` on the ${c.side} face` : ''}]` : c.kind === 'me_network' ? ' [ME network]' : c.kind ? ` [${c.kind}]` : ''
   // GregTech 的机器：原料格、产物格分开数（整个物品栏的大小还算上了玩家不放东西的格子，说明不了能放几样料）
   const ms = c.machineSlots
   const machineSlotText =
@@ -516,9 +558,20 @@ export function formatContainer(c: ContainerInfo, itemLimit: number): string {
   const head = `${formatPos(c)} ${nameOf(c, { block: true }) ?? c.id} [${c.id}]${kind}${slots}`
   const notes: string[] = []
   // 抽屉管理器自己不装东西：它管的东西用 list_drawers 看
-  if (c.kind === 'drawer_controller') notes.push(`manages ${c.drawers ?? '?'} drawer block(s); the library function list_drawers lists what they hold, given this position`)
+  if (c.kind === 'drawer_controller' && c.slaveOf) notes.push(`opens the drawers of the controller at ${formatPos(c.slaveOf)}; the library function list_drawers lists what they hold, given either position`)
+  else if (c.kind === 'drawer_controller') notes.push(`manages ${c.drawers ?? '?'} drawer block(s); the library function list_drawers lists what they hold, given this position`)
+  // 桶、超级箱：只装一种东西，数量是真实存量（它的格子只露出输出格那一组）
+  if (c.kind === 'deep_storage') notes.push(`holds one kind of item in bulk; real count${typeof c.capacity === 'number' ? `, room for ${c.capacity} in all` : ''}`)
+  // 末影箱、连起来的末影桶：几个是同一个箱子
+  if (c.shared) notes.push(SHARED_NOTE)
   if (c.controller) notes.push(`managed by the drawer controller at ${formatPos(c.controller)}`)
-  if (terminal && c.online !== false && !c.sameNetworkAs) notes.push(`what its ME network stores${typeof c.kinds === 'number' ? `, ${c.kinds} kind(s)` : ''}; real counts`)
+  if (terminal && c.online !== false && !c.sameNetworkAs) notes.push(`what its ME network stores${typeof c.kinds === 'number' ? `, ${c.kinds} kind(s)` : ''}; real counts${(c.items ?? []).some((it) => it.own !== undefined && it.own < (it.count ?? 1)) ? '; part of it sits in the chests, drawers, barrels or other networks its storage buses read' : ''}`)
+  // 经接口读到的网络：终端不在这份答案里，从读它的那个网络的终端取
+  if (c.kind === 'me_network') notes.push(`ME network ${c.network ?? '?'}, reached through an interface by the network of the terminal at ${formatPos(c)}; withdraw there; what that network stores itself, real counts`)
+  // ME 存储总线对着它：它的东西在那个网络的终端里也看得到
+  if (c.dim !== undefined) notes.push(`in dimension ${c.dim}, reached by an ME network across worlds`)
+  if (c.moreNetworks) notes.push(MORE_NETWORKS_NOTE)
+  if (c.readBy && c.readBy.length > 0) notes.push(`an ME network's storage bus faces it (${c.readBy.join(', ')}), so its items also show in that network's terminals${c.outOfRange ? '; listed although out of range because a network listed here reaches it' : ''}`)
   if (ms !== undefined && typeof ms.circuit === 'number') notes.push(ms.circuit > 0 ? `programmed circuit ${ms.circuit} set (a setting of its own, not in a slot)` : 'no programmed circuit set')
   const auto = attachedText(c.attached)
   if (auto) notes.push(auto)
@@ -539,7 +592,7 @@ export function formatContainer(c: ContainerInfo, itemLimit: number): string {
   return `${head}${note}: ${merged.length === 0 && hidden === 0 ? 'empty' : `${listed}${hidden > 0 ? `${listed ? ', ' : ''}… and ${hidden} more kinds` : ''}`}${covers}`
 }
 
-const SEEN_KINDS: Record<string, string> = { container: 'container', drawers: 'drawers', drawer_controller: 'drawer controller', machine: 'machine', me_terminal: 'ME terminal' }
+const SEEN_KINDS: Record<string, string> = { container: 'container', drawers: 'drawers', deep_storage: 'bulk storage', drawer_controller: 'drawer controller', machine: 'machine', me_terminal: 'ME terminal' }
 
 /** 一个玩家站在哪、朝哪看、准星指着什么、面前有哪些容器（world.player）。给模型看的英文。 */
 export function formatPlayerView(name: string, view: PlayerView): string {
@@ -1337,8 +1390,10 @@ export function formatStock(res: StockResult, radius: number, from: { of: string
         continue
       }
       // 在 ME 网络里：从那个终端取，container 就是终端的位置
-      const kind = p.kind === 'me_terminal' ? ' [ME network, through this terminal]' : p.kind ? ` [${p.kind}]` : ''
-      lines.push(`  - ${formatPos(p)} ${nameOf({ name: p.container }) ?? 'container'}${kind}: ${p.count}${exact ? ` (${exact})` : ''}`)
+      const kind = p.kind === 'me_terminal' ? (p.through ? ` [ME network ${p.network ?? '?'}, through this terminal]` : ' [ME network, through this terminal]') : p.kind === 'deep_storage' ? ' [bulk storage]' : p.kind ? ` [${p.kind}]` : ''
+      // ME 存储总线对着它：从那个网络的终端也取得出来
+      const read = `${p.moreNetworks ? ` (${MORE_NETWORKS_NOTE})` : ''}${p.dim !== undefined ? ` (in dimension ${p.dim})` : ''}${p.readBy && p.readBy.length > 0 ? ` (an ME storage bus of ${p.readBy.join(', ')} faces it: also in that network's terminals)` : ''}`
+      lines.push(`  - ${formatPos(p)} ${nameOf({ name: p.container }) ?? 'container'}${kind}: ${p.count}${exact ? ` (${exact})` : ''}${read}`)
     }
     if (count(it.morePlaces) > 0) lines.push(`  - … and ${it.morePlaces} more place(s) holding less`)
   }

@@ -15,8 +15,9 @@ import { BridgeError } from '../bridge/protocol.ts'
 import type { InventoryItem } from '../bridge/protocol.ts'
 import { StructureBook, structureCells } from '../packdata/index.ts'
 import type { ItemTable, Structure, StructurePart, StructureRow } from '../packdata/index.ts'
-import { formatPos, itemKey, nameOf } from './format.ts'
+import { formatPos, itemKey, mergeStockPlaces, nameOf } from './format.ts'
 import { guideNote } from './guide.ts'
+import { cube } from './reach.ts'
 import { spread, whereItStands } from './recipe-book.ts'
 import { int, obj, pos, str } from './schema.ts'
 import { fail } from './types.ts'
@@ -329,12 +330,11 @@ async function onHand(ctx: ToolContext, parts: readonly StructurePart[]): Promis
   }
   const me = await whereItStands(ctx)
   if (!me) return out
-  const answers = await Promise.all(spread(me, 48).map((c) => ctx.bridge.worldStock(c, { items: parts.map((p) => ({ id: p.id, meta: p.meta })), radius: 64 })))
+  const points = spread(me, 48)
+  const answers = await Promise.all(points.map((c) => ctx.bridge.worldStock(c, { items: parts.map((p) => ({ id: p.id, meta: p.meta })), radius: 64, areas: points.map((p) => cube(p, 64)) })))
   parts.forEach((p, n) => {
-    // 四个点各自的答案里同一个容器会重：按位置只算一次
-    const places = new Map<string, number>()
-    for (const res of answers) for (const place of res.items?.[n]?.places ?? []) places.set(`${place.x},${place.y},${place.z}`, place.count)
-    out.get(itemKey(p))!.stored = [...places.values()].reduce((a, b) => a + b, 0)
+    // 四个点各自的答案里同一个存放点会重：只算一次
+    out.get(itemKey(p))!.stored = mergeStockPlaces(answers.map((res) => res.items?.[n]?.places)).places.reduce((a, b) => a + b.count, 0)
   })
   return out
 }

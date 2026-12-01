@@ -393,6 +393,19 @@ describe('观察', () => {
     assert.match(around.content, /^- \(-45,99,-83\) Oak Drawers 1x2 \[StorageDrawers:fullDrawers2\] \[drawers\] .*12800× minecraft:cobblestone/m)
   })
 
+  it('JABBA 桶在 list_containers 里标成 [bulk storage]，数量是桶里的真实存量，不是输出格那一组', async (t) => {
+    // 反馈 f2：桶里有 914 个钢锭，只报了输出格的 64 个
+    const s = setup(t)
+    s.game.handlers['world.containers'] = () => ({
+      containers: [
+        { x: 176, y: 58, z: 406, id: 'JABBA:barrel', name: '更好的桶', kind: 'deep_storage', capacity: 4096, slots: 1, usedSlots: 1, items: [{ id: 'gregtech:gt.metaitem.01', meta: 11305, count: 914, name: 'Steel Ingot' }] },
+      ],
+      total: 1,
+    })
+    const listed = (await s.run('list_containers')).content.split('\n')
+    assert.equal(listed[1], '- (176,58,406) 更好的桶 [JABBA:barrel] [bulk storage] 1/1 slots used (holds one kind of item in bulk; real count, room for 4096 in all): 914× gregtech:gt.metaitem.01/11305 "Steel Ingot"')
+  })
+
   it('模型看到的工具说明里写明：存取、搬运、补给和卸货的位置都可以是抽屉', () => {
     // 用户实测时模型说“抽屉不一定能识别成容器”，根本没去试；它只能从这些说明里知道行不行
     const tool = (name: string) => programTools(ALL_TOOLS).find((x) => x.name === name)!
@@ -1588,9 +1601,10 @@ describe('物品、配方、库存、合成', () => {
     assert.equal(res.isError, undefined)
     // 没说看哪、看多远：看整个基地——它站在 (10,64,-4)，每个方向 160 格。身体一次最多看 64 格，切成 129 格见方的块：
     // x、z 各 3 块（321 格凑成 387 格，两头各多 33 格），上下 0–224 是 2 块；每块问一次。不带 meta 的就不带 meta（任何变体都算）
+    // 每一块都带着合起来盖住的整片（areas）：存储总线对着的容器在别的块里，网络那边也不再算它
     const wanted = [{ id: 'IC2:itemRecipePart', meta: 12 }, { ore: 'screwSteel' }, { id: 'minecraft:wool' }]
     const centers = [48, 177].flatMap((y) => [-119, 10, 139].flatMap((x) => [-133, -4, 125].map((z) => ({ x, y, z }))))
-    assert.deepEqual(s.game.callsOf('world.stock'), centers.map((c) => ({ ...c, dim: 0, items: wanted, radius: 64 })))
+    assert.deepEqual(s.game.callsOf('world.stock'), centers.map((c) => ({ ...c, dim: 0, items: wanted, radius: 64, areas: [{ x1: -183, y1: 0, z1: -197, x2: 203, y2: 241, z2: 189 }] })))
     const lines = res.content.split('\n')
     // 块挨着不重叠：一个容器只在一块里，数量照实加
     assert.match(lines[0]!, /^Looked into 37 container\(s\) within 160 blocks of you \(looked in 18 piece\(s\) of 129×129×129 blocks covering x -183\.\.203, y 0\.\.241, z -197\.\.189\)\./)

@@ -389,7 +389,7 @@ export function otherMachines(containers: readonly ContainerInfo[], known: reado
   }
   const out: OtherMachine[] = []
   for (const c of containers) {
-    if (taken.has(`${c.x},${c.y},${c.z}`) || c.kind === 'drawers' || c.kind === 'drawer_controller') continue
+    if (taken.has(`${c.x},${c.y},${c.z}`) || c.kind === 'drawers' || c.kind === 'drawer_controller' || c.kind === 'deep_storage') continue
     const found = asOtherMachine(c, catalog)
     if (found) out.push(from ? { ...found, dist: distance(from, found) } : found)
   }

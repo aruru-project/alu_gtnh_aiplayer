@@ -26,10 +26,13 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
+import alu.aiplayer.act.DeepStorage;
 import alu.aiplayer.act.Drawers;
 import alu.aiplayer.act.ItemFilter;
 import alu.aiplayer.act.Machines;
 import alu.aiplayer.act.MeNetworks;
+import alu.aiplayer.act.SharedInventories;
+import alu.aiplayer.act.Stores;
 import alu.aiplayer.bridge.RpcException;
 import alu.aiplayer.nav.NavWorld;
 import alu.aiplayer.util.J;
@@ -366,7 +369,8 @@ public final class WorldQueries {
                 if (!(n instanceof IInventory)) continue;
                 if (n instanceof net.minecraft.tileentity.TileEntityHopper) {
                     if (at[3] < 3) queue.add(new int[] { x, y, z, at[3] + 1 });
-                } else if (!Machines.isGregTech(n) && !Drawers.isController(n)) {
+                } else if ((!Machines.isGregTech(n) || DeepStorage.is(n)) && !Drawers.isController(n) && !Drawers.isSlave(n)) {
+                    // GregTech's own blocks there are machines, buses and pipes, except its super and quantum chests.
                     out.add(n);
                 }
             }
@@ -412,9 +416,13 @@ public final class WorldQueries {
         TileEntity te = w.blockExists(x, y, z) ? w.getTileEntity(x, y, z) : null;
         List<int[]> blocks = new ArrayList<>();
         JsonObject out = new JsonObject();
-        if (Drawers.isController(te)) {
-            blocks = Drawers.managed(te);
-            out.add("controller", J.pos(x, y, z));
+        // A controller's slave opens the same drawers as the controller it is joined to.
+        TileEntity controller = Drawers.isController(te) ? te : Drawers.controllerOfSlave(te);
+        if (controller != null) {
+            blocks = Drawers.managed(controller);
+            out.add("controller", J.pos(controller.xCoord, controller.yCoord, controller.zCoord));
+        } else if (Drawers.isSlave(te)) {
+            throw RpcException.notFound("the drawer controller slave at " + x + "," + y + "," + z + " is joined to no controller");
         } else if (Drawers.is(te)) {
             blocks.add(new int[] { x, y, z });
         } else {
@@ -543,9 +551,162 @@ public final class WorldQueries {
 
     private static final String[] SIDE_NAMES = { "down", "up", "north", "south", "west", "east" };
 
+    /**
+     * The containers around a point, nearest first; then the stores the ME networks listed here reach that are not
+     * among them (see {@link #readNetworks}): blocks out of range that their storage buses face, and networks they
+     * read through interfaces whose terminals are not here. Each store is in the list once, so a stock table made of
+     * the list counts it once: a terminal's items say how many of each are in its network's own storage ("own").
+     */
     public static JsonObject containers(World w, int cx, int cy, int cz, int radius, int offset, int limit,
-        int kinds) {
+        int kinds, List<int[]> areas) {
         if (radius > 32) throw RpcException.tooLarge("radius is limited to 32");
+        Survey sv = survey(w, cx, cy, cz, radius, areas, offset > 0);
+        List<Object> all = sv.all;
+        Map<Long, TileEntity> controllerOf = sv.controllerOf;
+        Map<Object, TileEntity> lists = sv.lists;
+        Map<TileEntity, MeNetworks.View> views = sv.views;
+        Map<String, Place> stores = sv.stores;
+        JsonArray list = new JsonArray();
+        for (int i = Math.max(0, offset); i < all.size() && list.size() < limit; i++) {
+            Object o = all.get(i);
+            if (o instanceof Place) {
+                list.add(describeReached(w, (Place) o, kinds));
+                continue;
+            }
+            TileEntity te = (TileEntity) o;
+            if (MeNetworks.isTerminalHost(te)) {
+                list.add(describeTerminal(te, kinds, lists, views, stores));
+                continue;
+            }
+            JsonObject c = describeContainer(w, te, kinds);
+            TileEntity controller = controllerOf.get(packed(te.xCoord, te.yCoord, te.zCoord));
+            if (controller != null) c.add("controller", J.pos(controller.xCoord, controller.yCoord, controller.zCoord));
+            JsonArray attached = attached(w, te);
+            if (attached.size() > 0) c.add("attached", attached);
+            // What the covers on its faces hold is not among its own slots: listed with it, face by face.
+            JsonArray covers = Machines.coversJson(te, kinds);
+            if (covers.size() > 0) c.add("covers", covers);
+            Place p = Stores.isStore(te) ? stores.get(storeKey(te, w)) : null;
+            if (p != null && !p.readBy.isEmpty()) c.add("readBy", strings(p.readBy));
+            list.add(c);
+        }
+        JsonObject o = new JsonObject();
+        o.add("containers", list);
+        o.addProperty("total", all.size());
+        o.addProperty("offset", Math.max(0, offset));
+        return o;
+    }
+
+    /**
+     * A store the listed networks reach that is not among the containers here: a block, described as any container,
+     * or a network read through an interface (kind me_network), at the terminal of the network that reads it, with
+     * what it keeps in its own storage.
+     */
+    private static JsonObject describeReached(World w, Place p, int kinds) {
+        if (p.network == null) {
+            World there = p.te.getWorldObj();
+            JsonObject c = describeContainer(there, p.te, kinds);
+            // Not near where the question was asked: listed because a bus of a network listed here reaches it.
+            c.addProperty("outOfRange", true);
+            if (p.elsewhere) c.addProperty("dim", there.provider.dimensionId);
+            JsonArray attached = attached(there, p.te);
+            if (attached.size() > 0) c.add("attached", attached);
+            if (!p.readBy.isEmpty()) c.add("readBy", strings(p.readBy));
+            return c;
+        }
+        JsonObject c = J.pos(p.te.xCoord, p.te.yCoord, p.te.zCoord);
+        c.addProperty("id", Names.blockId(p.te.getBlockType()));
+        c.addProperty("name", "ME network");
+        c.addProperty("kind", "me_network");
+        c.addProperty("side", SIDE_NAMES[p.view.side]);
+        c.addProperty("network", p.network);
+        if (p.through != null) c.addProperty("through", p.through);
+        Map<String, JsonObject> merged = new LinkedHashMap<>();
+        for (MeNetworks.Stored st : p.items()) tallyKind(merged, st.prototype, st.count);
+        listMostFirst(c, merged, kinds);
+        return c;
+    }
+
+    /** {@code merged} into c's items, most first, at most {@code kinds} of them; kinds and moreKinds say how many. */
+    private static void listMostFirst(JsonObject c, Map<String, JsonObject> merged, int kinds) {
+        List<JsonObject> sorted = new ArrayList<>(merged.values());
+        Collections.sort(
+            sorted,
+            (a, b) -> Long.compare(
+                b.get("count")
+                    .getAsLong(),
+                a.get("count")
+                    .getAsLong()));
+        JsonArray items = new JsonArray();
+        for (JsonObject item : sorted) {
+            if (items.size() >= kinds) break;
+            items.add(item);
+        }
+        c.add("items", items);
+        c.addProperty("kinds", merged.size());
+        if (merged.size() > items.size()) c.addProperty("moreKinds", merged.size() - items.size());
+    }
+
+    /**
+     * What world.containers lists, told over everything found rather than over the page asked for: the containers in
+     * range, nearest first, then the stores the listed networks reach that are not among them. Reading the networks
+     * is the costly part, and every page needs all of it; a later page of the same question (offset above 0) asked
+     * within a second reuses that question's survey, which also keeps the pages of one listing to one moment.
+     */
+    private static final class Survey {
+
+        final String key;
+        final World world;
+        final long made;
+        final List<Object> all;
+        final Map<Long, TileEntity> controllerOf;
+        final Map<Object, TileEntity> lists;
+        final Map<TileEntity, MeNetworks.View> views;
+        final Map<String, Place> stores;
+
+        Survey(String key, World world, long made, List<Object> all, Map<Long, TileEntity> controllerOf, Map<Object, TileEntity> lists,
+            Map<TileEntity, MeNetworks.View> views, Map<String, Place> stores) {
+            this.key = key;
+            this.world = world;
+            this.made = made;
+            this.all = all;
+            this.controllerOf = controllerOf;
+            this.lists = lists;
+            this.views = views;
+            this.stores = stores;
+        }
+    }
+
+    /**
+     * The latest surveys, by query: a listing cut into pieces asks for the pages of several pieces in turn, and each
+     * piece's later pages reuse its own survey.
+     */
+    private static final Map<String, Survey> recent = new LinkedHashMap<String, Survey>(16, 0.75f, true) {
+
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Survey> eldest) {
+            return size() > 16;
+        }
+    };
+
+    private static Survey survey(World w, int cx, int cy, int cz, int radius, List<int[]> areas, boolean laterPage) {
+        StringBuilder k = new StringBuilder().append(w.provider.dimensionId)
+            .append(':')
+            .append(cx)
+            .append(',')
+            .append(cy)
+            .append(',')
+            .append(cz)
+            .append('/')
+            .append(radius);
+        if (areas != null) for (int[] a : areas) k.append('|')
+            .append(java.util.Arrays.toString(a));
+        String key = k.toString();
+        Survey s = recent.get(key);
+        long age = s == null ? -1 : w.getTotalWorldTime() - s.made;
+        if (laterPage && s != null && s.world == w && age >= 0 && age <= 20) return s;
+        int[] range = cube(cx, cy, cz, radius);
+        if (areas == null) areas = Collections.singletonList(range);
         List<TileEntity> found = new ArrayList<>();
         for (TileEntity te : tileEntities(w, cx - radius, cz - radius, cx + radius, cz + radius)) {
             if (Math.abs(te.yCoord - cy) > radius) continue;
@@ -570,28 +731,26 @@ public final class WorldQueries {
             MeNetworks.View v = MeNetworks.glance(te, MeNetworks.terminalSide(te, null));
             if (v != null && v.online && v.network != null && !lists.containsKey(v.network)) lists.put(v.network, te);
         }
-        JsonArray list = new JsonArray();
-        for (int i = Math.max(0, offset); i < found.size() && list.size() < limit; i++) {
-            TileEntity te = found.get(i);
-            if (MeNetworks.isTerminalHost(te)) {
-                list.add(describeTerminal(te, kinds, lists));
-                continue;
-            }
-            JsonObject c = describeContainer(w, te, kinds);
-            TileEntity controller = controllerOf.get(packed(te.xCoord, te.yCoord, te.zCoord));
-            if (controller != null) c.add("controller", J.pos(controller.xCoord, controller.yCoord, controller.zCoord));
-            JsonArray attached = attached(w, te);
-            if (attached.size() > 0) c.add("attached", attached);
-            // What the covers on its faces hold is not among its own slots: listed with it, face by face.
-            JsonArray covers = Machines.coversJson(te, kinds);
-            if (covers.size() > 0) c.add("covers", covers);
-            list.add(c);
+        // The stores here, and what the listed networks reach; also told over everything found.
+        Map<String, Place> stores = new LinkedHashMap<>();
+        for (TileEntity te : found) if (Stores.isStore(te)) addStore(stores, te, w);
+        List<Object[]> read = new ArrayList<>();
+        Map<TileEntity, MeNetworks.View> views = new java.util.IdentityHashMap<>();
+        for (TileEntity te : lists.values()) {
+            MeNetworks.View v = MeNetworks.view(te, MeNetworks.terminalSide(te, null));
+            if (v == null || !v.online) continue;
+            views.put(te, v);
+            read.add(new Object[] { te, v });
         }
-        JsonObject o = new JsonObject();
-        o.add("containers", list);
-        o.addProperty("total", found.size());
-        o.addProperty("offset", Math.max(0, offset));
-        return o;
+        Set<String> listedHere = new HashSet<>(stores.keySet());
+        for (MeNetworks.View v : views.values()) if (v.networkId != null) listedHere.add("me:" + v.networkId);
+        readNetworks(w, range, areas, read, stores);
+        List<Object> all = new ArrayList<Object>(found);
+        // Radius 0 looks at one container in full: what its network reaches elsewhere is not asked for.
+        if (radius > 0) for (Map.Entry<String, Place> e : stores.entrySet()) if (!listedHere.contains(e.getKey())) all.add(e.getValue());
+        s = new Survey(key, w, w.getTotalWorldTime(), all, controllerOf, lists, views, stores);
+        recent.put(key, s);
+        return s;
     }
 
     private static long packed(int x, int y, int z) {
@@ -669,19 +828,20 @@ public final class WorldQueries {
     }
 
     /**
-     * Where the listed items are kept: every container and drawer in loaded chunks within the radius is looked
-     * into, and for each item the total and the places holding the most are reported.
+     * Where the listed items are kept: every store in loaded chunks within the radius, and every store the ME
+     * networks there reach (see {@link #readNetworks}), each once. For each item: the total, and the places holding
+     * the most. A place another answer may report as well (a network, a shared inventory, a store a network reaches)
+     * is always listed, so that answers put together count it once.
      */
-    public static JsonObject stock(World w, int cx, int cy, int cz, int radius, JsonArray wantedJson) {
+    public static JsonObject stock(World w, int cx, int cy, int cz, int radius, JsonArray wantedJson,
+        List<int[]> areas) {
         if (radius > 64) throw RpcException.tooLarge("radius is limited to 64");
+        int[] range = cube(cx, cy, cz, radius);
+        if (areas == null) areas = Collections.singletonList(range);
         List<Sought> wanted = new ArrayList<>();
         for (JsonElement e : wantedJson) wanted.add(new Sought(e.getAsJsonObject()));
-        int n = wanted.size();
-        long[] totals = new long[n];
-        List<List<Object[]>> places = new ArrayList<>();
-        for (int i = 0; i < n; i++) places.add(new ArrayList<Object[]>());
-        int looked = 0;
-        // An ME network is looked into once, at the terminal of it nearest to the centre.
+        Map<String, Place> stores = new LinkedHashMap<>();
+        // An ME network is read once, at the terminal of it nearest to the centre.
         Map<Object, Object[]> terminals = new java.util.IdentityHashMap<>();
         for (TileEntity te : tileEntities(w, cx - radius, cz - radius, cx + radius, cz + radius)) {
             if (Math.abs(te.yCoord - cy) > radius) continue;
@@ -694,101 +854,23 @@ public final class WorldQueries {
                 if (best == null || d < (Long) best[1]) terminals.put(v.network, new Object[] { te, d, side });
                 continue;
             }
-            if (!(te instanceof IInventory)) continue;
-            // A drawer controller shows what the drawers behind it hold; counting it would count them twice.
-            if (Names.blockId(te.getBlockType())
-                .startsWith("StorageDrawers:controller")) continue;
-            looked++;
-            long[] found = new long[n];
-            List<Map<String, JsonObject>> kinds = new ArrayList<>();
-            for (int i = 0; i < n; i++) kinds.add(new LinkedHashMap<String, JsonObject>());
-            try {
-                if (Drawers.is(te)) {
-                    for (Drawers.Slot d : Drawers.slots(te)) {
-                        if (d.prototype == null || d.count <= 0) continue;
-                        for (int i = 0; i < n; i++) {
-                            if (wanted.get(i)
-                                .matches(d.prototype)) {
-                                found[i] += d.count;
-                                tallyKind(kinds.get(i), d.prototype, d.count);
-                            }
-                        }
-                    }
-                } else {
-                    IInventory inv = (IInventory) te;
-                    int size = inv.getSizeInventory();
-                    for (int slot = 0; slot < size; slot++) {
-                        ItemStack s = inv.getStackInSlot(slot);
-                        if (s == null || s.stackSize <= 0) continue;
-                        for (int i = 0; i < n; i++) {
-                            if (wanted.get(i)
-                                .matches(s)) {
-                                found[i] += s.stackSize;
-                                tallyKind(kinds.get(i), s, s.stackSize);
-                            }
-                        }
-                    }
-                }
-            } catch (Throwable t) {
-                continue;
-            }
-            for (int i = 0; i < n; i++) {
-                if (found[i] <= 0) continue;
-                totals[i] += found[i];
-                places.get(i)
-                    .add(new Object[] { te, found[i], kinds.get(i) });
-            }
-            // What the covers on its faces hold: a separate place each, reached from that face.
+            if (!Stores.isStore(te)) continue;
+            // Ender chests of the same colours open one inventory: one store, at the first of them.
+            addStore(stores, te, w);
+            // What the covers on its faces hold: a store each, reached from that face.
             for (Machines.Cover cover : Machines.covers(te)) {
-                if (cover.holds == null) continue;
-                long[] inCover = new long[n];
-                List<Map<String, JsonObject>> coverKinds = new ArrayList<>();
-                for (int i = 0; i < n; i++) coverKinds.add(new LinkedHashMap<String, JsonObject>());
-                for (ItemStack st : cover.holds) {
-                    if (st == null || st.stackSize <= 0) continue;
-                    for (int i = 0; i < n; i++) {
-                        if (wanted.get(i)
-                            .matches(st)) {
-                            inCover[i] += st.stackSize;
-                            tallyKind(coverKinds.get(i), st, st.stackSize);
-                        }
-                    }
-                }
-                for (int i = 0; i < n; i++) {
-                    if (inCover[i] <= 0) continue;
-                    totals[i] += inCover[i];
-                    places.get(i)
-                        .add(new Object[] { te, inCover[i], coverKinds.get(i), cover });
-                }
+                if (cover.holds != null) stores.put(te.xCoord + "," + te.yCoord + "," + te.zCoord + "," + cover.side, Place.cover(te, cover));
             }
         }
+        List<Object[]> read = new ArrayList<>();
         for (Object[] terminal : terminals.values()) {
             TileEntity te = (TileEntity) terminal[0];
-            MeNetworks.View v = MeNetworks.view(te, (Integer) terminal[2]);
-            if (v == null || !v.online) continue;
-            looked++;
-            long[] found = new long[n];
-            List<Map<String, JsonObject>> kinds = new ArrayList<>();
-            for (int i = 0; i < n; i++) kinds.add(new LinkedHashMap<String, JsonObject>());
-            for (MeNetworks.Stored st : v.stored) {
-                for (int i = 0; i < n; i++) {
-                    if (wanted.get(i)
-                        .matches(st.prototype)) {
-                        found[i] += st.count;
-                        tallyKind(kinds.get(i), st.prototype, st.count);
-                    }
-                }
-            }
-            for (int i = 0; i < n; i++) {
-                if (found[i] <= 0) continue;
-                totals[i] += found[i];
-                places.get(i)
-                    .add(new Object[] { te, found[i], kinds.get(i), v });
-            }
+            MeNetworks.View v = MeNetworks.stores(te, (Integer) terminal[2]);
+            if (v != null && v.online) read.add(new Object[] { te, v });
         }
+        readNetworks(w, range, areas, read, stores);
         JsonArray items = new JsonArray();
-        for (int i = 0; i < n; i++) {
-            Sought want = wanted.get(i);
+        for (Sought want : wanted) {
             JsonObject o;
             if (want.ore != null) {
                 o = new JsonObject();
@@ -797,31 +879,28 @@ public final class WorldQueries {
                 o = want.filter.toJson();
                 o.remove("count");
             }
-            o.addProperty("total", totals[i]);
-            List<Object[]> at = places.get(i);
+            long total = 0;
+            List<Object[]> at = new ArrayList<>();
+            for (Place p : stores.values()) {
+                long count = 0;
+                Map<String, JsonObject> kinds = new LinkedHashMap<>();
+                for (MeNetworks.Stored st : p.items()) {
+                    if (!want.matches(st.prototype)) continue;
+                    count += st.count;
+                    tallyKind(kinds, st.prototype, st.count);
+                }
+                if (count <= 0) continue;
+                total += count;
+                at.add(new Object[] { p, count, kinds });
+            }
+            o.addProperty("total", total);
             Collections.sort(at, (a, b) -> Long.compare((Long) b[1], (Long) a[1]));
             JsonArray where = new JsonArray();
+            int plain = 0;
             for (Object[] pl : at) {
-                if (where.size() >= 6) break;
-                TileEntity te = (TileEntity) pl[0];
-                JsonObject c = J.pos(te.xCoord, te.yCoord, te.zCoord);
-                String machine = Machines.name(te);
-                c.addProperty("container", machine != null ? machine : blockName(te.getBlockType(), te.getBlockMetadata()));
-                if (Drawers.is(te)) c.addProperty("kind", "drawers");
-                if (pl.length > 3 && pl[3] instanceof MeNetworks.View) {
-                    // In the ME network that terminal belongs to: taken through the terminal, by its position.
-                    MeNetworks.View v = (MeNetworks.View) pl[3];
-                    c.addProperty("container", v.name);
-                    c.addProperty("kind", "me_terminal");
-                    c.addProperty("side", SIDE_NAMES[v.side]);
-                    if (v.networkId != null) c.addProperty("network", v.networkId);
-                } else if (pl.length > 3) {
-                    // Inside a cover on one face of that block: sneak and right-click the face to open it.
-                    Machines.Cover cover = (Machines.Cover) pl[3];
-                    c.addProperty("kind", "cover");
-                    c.addProperty("cover", Names.displayName(cover.item));
-                    c.addProperty("side", Machines.SIDES[cover.side]);
-                }
+                Place p = (Place) pl[0];
+                if (!p.joined() && plain++ >= 6) continue;
+                JsonObject c = p.json();
                 c.addProperty("count", (Long) pl[1]);
                 if (want.open()) {
                     // Which exact items these are, so they can be asked for by id and meta.
@@ -839,8 +918,189 @@ public final class WorldQueries {
         }
         JsonObject out = new JsonObject();
         out.add("items", items);
-        out.addProperty("containersLookedInto", looked);
+        out.addProperty("containersLookedInto", stores.size());
         return out;
+    }
+
+    /** The box of a query's own range: every direction radius blocks from the centre. */
+    private static int[] cube(int cx, int cy, int cz, int radius) {
+        return new int[] { cx - radius, cy - radius, cz - radius, cx + radius, cy + radius, cz + radius };
+    }
+
+    private static boolean inAreas(List<int[]> areas, int x, int y, int z) {
+        for (int[] a : areas) {
+            if (x >= a[0] && y >= a[1] && z >= a[2] && x <= a[3] && y <= a[4] && z <= a[5]) return true;
+        }
+        return false;
+    }
+
+    /**
+     * One store, as an answer reports it: a block's own slots, a cover on one face of a block, a shared inventory
+     * (at the block it was found through), or one ME network's own storage (at the terminal it is reached through).
+     * Two answers that report the same store name it the same way (stockPlaceKey in the brain).
+     */
+    private static final class Place {
+
+        /** The block; for a network, the terminal it is reached through. */
+        final TileEntity te;
+        /** What it keeps; a block's is read when first asked for (world.containers describes blocks anew). */
+        private List<MeNetworks.Stored> items;
+        /** A network's: the terminal's view, the network's name, and the network that reads it (null: itself). */
+        final MeNetworks.View view;
+        final String network, through;
+        final Machines.Cover cover;
+        /** The networks whose storage buses face this block. */
+        final Set<String> readBy = new java.util.LinkedHashSet<>();
+        /** In another world than the one asked about (a shared inventory reached across worlds). */
+        boolean elsewhere;
+
+        private Place(TileEntity te, List<MeNetworks.Stored> items, MeNetworks.View view, String network, String through,
+            Machines.Cover cover) {
+            this.te = te;
+            this.items = items;
+            this.view = view;
+            this.network = network;
+            this.through = through;
+            this.cover = cover;
+        }
+
+        static Place block(TileEntity te) {
+            Place p = new Place(te, null, null, null, null, null);
+            // Told from the block's neighbours, so that every answer reporting it says it: a machine an ME bus
+            // reads is stock, whichever answer read that bus's network.
+            p.readBy.addAll(MeNetworks.busesFacing(te));
+            // A bus on either half of a double chest reads both.
+            TileEntity half = te instanceof net.minecraft.tileentity.TileEntityChest ? Stores.otherHalf(te) : null;
+            if (half != null) p.readBy.addAll(MeNetworks.busesFacing(half));
+            return p;
+        }
+
+        static Place cover(TileEntity te, Machines.Cover cover) {
+            List<MeNetworks.Stored> held = new ArrayList<>();
+            for (ItemStack st : cover.holds) if (st != null && st.stackSize > 0) held.add(new MeNetworks.Stored(st, st.stackSize));
+            return new Place(te, held, null, null, null, cover);
+        }
+
+        static Place network(TileEntity terminal, MeNetworks.View v, String network, List<MeNetworks.Stored> own) {
+            return new Place(terminal, new ArrayList<>(own), v, network, network.equals(v.networkId) ? null : v.networkId, null);
+        }
+
+        List<MeNetworks.Stored> items() {
+            if (items == null) items = Stores.contents(te);
+            return items;
+        }
+
+        String shared() {
+            return network == null && cover == null ? SharedInventories.key(te) : null;
+        }
+
+        /** Whether another answer may report it too, so that it has to be listed for them to be put together. */
+        boolean joined() {
+            return network != null || !readBy.isEmpty() || shared() != null;
+        }
+
+        /** Where it is and what it is, as world.stock gives a place (without the count). */
+        JsonObject json() {
+            JsonObject c = J.pos(te.xCoord, te.yCoord, te.zCoord);
+            if (network != null) {
+                // In the ME network: taken through that terminal, by its position.
+                c.addProperty("container", view.name);
+                c.addProperty("kind", "me_terminal");
+                c.addProperty("side", SIDE_NAMES[view.side]);
+                c.addProperty("network", network);
+                if (through != null) c.addProperty("through", through);
+                if (through == null && view.moreNetworks) c.addProperty("moreNetworks", true);
+                return c;
+            }
+            String machine = Machines.name(te);
+            c.addProperty("container", machine != null ? machine : blockName(te.getBlockType(), te.getBlockMetadata()));
+            if (cover != null) {
+                // Inside a cover on one face of that block: sneak and right-click the face to open it.
+                c.addProperty("kind", "cover");
+                c.addProperty("cover", Names.displayName(cover.item));
+                c.addProperty("side", Machines.SIDES[cover.side]);
+                return c;
+            }
+            if (Drawers.is(te)) c.addProperty("kind", "drawers");
+            else if (DeepStorage.is(te)) c.addProperty("kind", "deep_storage");
+            String shared = shared();
+            if (shared != null) c.addProperty("shared", shared);
+            if (!readBy.isEmpty()) c.add("readBy", strings(readBy));
+            if (elsewhere) c.addProperty("dim", te.getWorldObj().provider.dimensionId);
+            return c;
+        }
+    }
+
+    /**
+     * The name a store's block goes by in every answer about world w: a shared inventory's key, else its position,
+     * after its world's id when that is not w (stockPlaceKey in the brain).
+     */
+    private static String storeKey(TileEntity te, World w) {
+        String shared = SharedInventories.key(te);
+        if (shared != null) return "shared:" + shared;
+        String at = te.xCoord + "," + te.yCoord + "," + te.zCoord + ",";
+        return te.getWorldObj() == w ? at : te.getWorldObj().provider.dimensionId + "@" + at;
+    }
+
+    /**
+     * A store found in range, under its key; a twin of a shared inventory already there adds the buses facing it, so
+     * that readBy does not depend on which twin was found first.
+     */
+    private static void addStore(Map<String, Place> stores, TileEntity te, World w) {
+        String key = storeKey(te, w);
+        Place had = stores.get(key);
+        if (had == null) stores.put(key, Place.block(te));
+        else had.readBy.addAll(MeNetworks.busesFacing(te));
+    }
+
+    private static JsonArray strings(Iterable<String> all) {
+        JsonArray a = new JsonArray();
+        for (String s : all) a.add(new com.google.gson.JsonPrimitive(s));
+        return a;
+    }
+
+    /**
+     * Adds what the networks read here ({@code read}: terminal, view) reach to {@code stores}: each network's own
+     * storage, at its own terminal when one is read here, else at the terminal of a network that reads it through
+     * an interface; and the stores their storage buses face, each marked with the networks that read it. A store a
+     * bus faces is left out when it lies in {@code areas} but outside this query's {@code range}: the answer whose
+     * range holds it reports it. Networks that read each other, in a loop or both ways, are each read once.
+     */
+    private static void readNetworks(World w, int[] range, List<int[]> areas, List<Object[]> read, Map<String, Place> stores) {
+        for (Object[] r : read) {
+            MeNetworks.View v = (MeNetworks.View) r[1];
+            if (v.networkId == null) continue;
+            // Without the list of where it keeps things, its list as it stands is all there is to go by.
+            stores.put("me:" + v.networkId, Place.network((TileEntity) r[0], v, v.networkId, v.self != null ? v.self.own : v.stored));
+        }
+        List<int[]> range1 = Collections.singletonList(range);
+        Set<String> walked = new HashSet<>();
+        for (Object[] r : read) {
+            TileEntity terminal = (TileEntity) r[0];
+            MeNetworks.View v = (MeNetworks.View) r[1];
+            if (v.self == null) continue;
+            List<MeNetworks.Net> nets = new ArrayList<>();
+            nets.add(v.self);
+            nets.addAll(v.reached.values());
+            for (MeNetworks.Net net : nets) {
+                if (net.id == null || !walked.add(net.id)) continue;
+                stores.computeIfAbsent("me:" + net.id, k -> Place.network(terminal, v, net.id, net.own));
+                for (TileEntity t : net.reaches) {
+                    // In another world (reached through a quantum bridge): a store of its own, marked with that world,
+                    // under a key naming the world; a shared inventory (an ender chest) under its key, as any answer
+                    // that has a twin in this world names it.
+                    boolean elsewhere = t.getWorldObj() != w;
+                    String key = storeKey(t, w);
+                    Place p = stores.get(key);
+                    if (p == null) {
+                        if (!elsewhere && !inAreas(range1, t.xCoord, t.yCoord, t.zCoord) && inAreas(areas, t.xCoord, t.yCoord, t.zCoord)) continue;
+                        stores.put(key, p = Place.block(t));
+                        p.elsewhere = elsewhere;
+                    }
+                    p.readBy.add(net.id);
+                }
+            }
+        }
     }
 
     private static void tallyKind(Map<String, JsonObject> into, ItemStack s, long count) {
@@ -900,11 +1160,14 @@ public final class WorldQueries {
     }
 
     /**
-     * A terminal of an ME network (Applied Energistics), given as a container: what its network stores, merged per
+     * A terminal of an ME network (Applied Energistics), given as a container: what its network lists, merged per
      * item with real counts, the way a drawer's are. {@code lists} says, for each network, which terminal of it
-     * carries the list; the others name that one in sameNetworkAs and list nothing, so nothing is counted twice.
+     * carries the list; the others name that one in sameNetworkAs and list nothing, so nothing is counted twice. Of
+     * each item, "own" says how many are in the network's own storage when that is not all of them: the rest is in
+     * stores its buses face or networks it reads, listed as containers of their own.
      */
-    private static JsonObject describeTerminal(TileEntity te, int kinds, Map<Object, TileEntity> lists) {
+    private static JsonObject describeTerminal(TileEntity te, int kinds, Map<Object, TileEntity> lists,
+        Map<TileEntity, MeNetworks.View> views, Map<String, Place> stores) {
         JsonObject c = J.pos(te.xCoord, te.yCoord, te.zCoord);
         c.addProperty("id", Names.blockId(te.getBlockType()));
         int side = MeNetworks.terminalSide(te, null);
@@ -912,10 +1175,9 @@ public final class WorldQueries {
         c.addProperty("name", glance == null ? "ME Terminal" : glance.name);
         c.addProperty("kind", "me_terminal");
         c.addProperty("side", SIDE_NAMES[side]);
-        JsonArray items = new JsonArray();
-        c.add("items", items);
         if (glance == null || !glance.online) {
             // Dark: no power or no channel. A player sees nothing in it either.
+            c.add("items", new JsonArray());
             c.addProperty("online", false);
             return c;
         }
@@ -923,31 +1185,33 @@ public final class WorldQueries {
         if (glance.networkId != null) c.addProperty("network", glance.networkId);
         TileEntity first = lists.get(glance.network);
         if (first != null && first != te) {
+            c.add("items", new JsonArray());
             c.add("sameNetworkAs", J.pos(first.xCoord, first.yCoord, first.zCoord));
             return c;
         }
-        MeNetworks.View v = MeNetworks.view(te, side);
+        MeNetworks.View v = views.get(te);
         if (v == null) {
+            c.add("items", new JsonArray());
             c.addProperty("unreadable", true);
             return c;
         }
         Map<String, JsonObject> merged = new LinkedHashMap<>();
         for (MeNetworks.Stored st : v.stored) tallyKind(merged, st.prototype, st.count);
-        // Most first, so that a list cut short keeps what there is most of.
-        List<JsonObject> sorted = new ArrayList<>(merged.values());
-        Collections.sort(
-            sorted,
-            (a, b) -> Long.compare(
-                b.get("count")
-                    .getAsLong(),
-                a.get("count")
-                    .getAsLong()));
-        for (JsonObject item : sorted) {
-            if (items.size() >= kinds) break;
-            items.add(item);
+        Place home = v.networkId == null ? null : stores.get("me:" + v.networkId);
+        if (home != null) {
+            Map<String, Long> own = new HashMap<>();
+            for (MeNetworks.Stored st : home.items()) own.merge(Names.itemId(st.prototype.getItem()) + "@" + Names.meta(st.prototype), st.count, Long::sum);
+            for (Map.Entry<String, JsonObject> e : merged.entrySet()) {
+                long count = e.getValue()
+                    .get("count")
+                    .getAsLong();
+                long mine = Math.min(count, own.getOrDefault(e.getKey(), 0L));
+                if (mine < count) e.getValue()
+                    .addProperty("own", mine);
+            }
         }
-        c.addProperty("kinds", merged.size());
-        if (merged.size() > items.size()) c.addProperty("moreKinds", merged.size() - items.size());
+        listMostFirst(c, merged, kinds);
+        if (v.moreNetworks) c.addProperty("moreNetworks", true);
         return c;
     }
 
@@ -960,9 +1224,16 @@ public final class WorldQueries {
         String machine = Machines.name(te);
         c.addProperty("name", machine != null ? machine : blockName(b, te.getBlockMetadata()));
         if (machine != null) c.addProperty("kind", "machine");
+        String shared = SharedInventories.key(te);
+        if (shared != null) c.addProperty("shared", shared);
         int size = 0, used = 0;
         Map<String, JsonObject> merged = new LinkedHashMap<>();
-        if (Drawers.isController(te)) {
+        if (Drawers.isSlave(te)) {
+            // It opens the drawers of the controller it is joined to, as the controller does: nothing of its own.
+            c.addProperty("kind", "drawer_controller");
+            TileEntity controller = Drawers.controllerOfSlave(te);
+            if (controller != null) c.add("slaveOf", J.pos(controller.xCoord, controller.yCoord, controller.zCoord));
+        } else if (Drawers.isController(te)) {
             // It shows every drawer it manages as if it were one chest, a stack per slot. The drawers are listed
             // in their own right with their real counts (world.drawers gives them all at once), so nothing here.
             c.addProperty("kind", "drawer_controller");
@@ -983,15 +1254,36 @@ public final class WorldQueries {
                 used++;
                 String key = Names.itemId(d.prototype.getItem()) + "@" + Names.meta(d.prototype);
                 JsonObject item = merged.get(key);
-                int already = item == null ? 0
+                long already = item == null ? 0
                     : item.get("count")
-                        .getAsInt();
+                        .getAsLong();
                 if (item == null) {
                     item = Names.describe(d.prototype);
                     item.remove("durability");
                     merged.put(key, item);
                 }
                 item.addProperty("count", already + d.count);
+            }
+        } else if (DeepStorage.is(te)) {
+            // A barrel: one kind of item in bulk, its slots showing only the stack in the output slot.
+            c.addProperty("kind", "deep_storage");
+            size = 1;
+            int capacity = DeepStorage.capacity(te);
+            if (capacity >= 0) c.addProperty("capacity", capacity);
+            for (DeepStorage.Held h : DeepStorage.contents(te)) {
+                used = 1;
+                // Kinds told apart only by their tags are one line here, as in any chest.
+                String key = Names.itemId(h.item.getItem()) + "@" + Names.meta(h.item);
+                JsonObject item = merged.get(key);
+                long already = item == null ? 0
+                    : item.get("count")
+                        .getAsLong();
+                if (item == null) {
+                    item = Names.describe(h.item);
+                    item.remove("durability");
+                    merged.put(key, item);
+                }
+                item.addProperty("count", already + h.count);
             }
         } else try {
             size = inv.getSizeInventory();
@@ -1009,7 +1301,7 @@ public final class WorldQueries {
                     item.addProperty(
                         "count",
                         item.get("count")
-                            .getAsInt() + s.stackSize);
+                            .getAsLong() + s.stackSize);
                 }
             }
         } catch (Throwable t) {

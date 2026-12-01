@@ -125,6 +125,30 @@ describe('total_materials：照基地的做法展开整棵树', () => {
     assert.deepEqual(res.data.missing, [{ id: 'gregtech:gt.metaitem.02', meta: 31305, name: '钢齿轮', count: 1, needed: 1, why: 'none', inStorage: 0 }])
   })
 
+  it('total_materials：共用一个物品栏的两个末影箱，身体报的是没接漏斗的那个，另一个接着漏斗：整份都算自动化里的', async (t) => {
+    const ender = { id: 'EnderStorage:enderChest', name: 'Ender Chest', shared: 'ender:global/7' }
+    const hopper = [{ x: 14, y: 65, z: -4, name: 'Hopper', kind: 'hopper' }]
+    const s = setup(t, {
+      boxes: [chest([stack(P.steelIngot, 20)], { ...ender, x: 12 }), chest([stack(P.steelIngot, 20)], { ...ender, x: 14, attached: hopper })],
+    })
+    const res = await s.total({ ...P.steelIngot, count: 5 })
+    assert.equal(res.ok, true)
+    // 漏斗接在另一个末影箱上：这份 20 个钢锭是自动化里的，不算库存
+    assert.match(res.text, /none in storage; 20 more in automated containers, not counted/)
+    assert.doesNotMatch(res.text, /20 in storage/)
+  })
+
+  it('total_materials：网络在别的世界里读到的箱子，和这里同位置接着漏斗的箱子不是一个：它的钢锭算库存', async (t) => {
+    const hopper = [{ x: 13, y: 64, z: -4, name: 'Hopper', kind: 'hopper' }]
+    const s = setup(t, {
+      boxes: [chest([stack(P.steelIngot, 20)], { x: 12, attached: hopper }), chest([stack(P.steelIngot, 30)], { x: 12, dim: -1 })],
+    })
+    const res = await s.total({ ...P.steelIngot, count: 5 })
+    assert.equal(res.ok, true)
+    // 下界那 30 个是库存；只有这里接着漏斗的 20 个算自动化里的
+    assert.match(res.text, /need 5, 30 in storage; 20 more in automated containers, not counted/)
+  })
+
   it('给 automated: true：接着漏斗的箱子里的钢锭也算库存，钢锭够了就不用做；用了哪里写着它接着什么', async (t) => {
     const s = setup(t)
     const res = await s.total({ ...P.blades, automated: true })

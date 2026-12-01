@@ -33,6 +33,7 @@ import type {
   ScreenState,
   WorldBlocks,
   ServerInfo,
+  StockArea,
   StockQuery,
   StockResult,
   TaskInfo,
@@ -92,7 +93,7 @@ export class BridgeApi {
    * 由近到远。total 是范围里的总数，containers 只是从 offset 起的一页。
    * kinds：每个容器最多列多少种物品（默认 60，最多 2000），没列的记在 moreKinds 里。把一个容器看全：以它为中心、radius 0、kinds 给大。
    */
-  worldContainers(center: Center, p: { radius?: number; offset?: number; limit?: number; kinds?: number } = {}): Promise<{ containers?: ContainerInfo[]; total?: number; offset?: number }> {
+  worldContainers(center: Center, p: { radius?: number; offset?: number; limit?: number; kinds?: number; areas?: StockArea[] } = {}): Promise<{ containers?: ContainerInfo[]; total?: number; offset?: number }> {
     return this.call('world.containers', { ...center, ...p })
   }
   worldEntities(center: Center, p: { radius?: number; offset?: number; limit?: number } = {}): Promise<{ entities?: EntityInfo[]; total?: number; offset?: number; more?: number }> {
@@ -147,7 +148,7 @@ export class BridgeApi {
   }
 
   /** 这些东西存在附近哪些箱子、抽屉里，各多少。 */
-  worldStock(center: Center, p: { items: StockQuery[]; radius?: number }): Promise<StockResult> {
+  worldStock(center: Center, p: { items: StockQuery[]; radius?: number; areas?: StockArea[] }): Promise<StockResult> {
     return this.call('world.stock', { ...center, ...p })
   }
 
