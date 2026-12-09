@@ -63,7 +63,7 @@ describe('agent 的一轮决策', () => {
     assert.deepEqual(sentToTalk(h).at(-1), '平好了。')
   })
 
-  it('背包里杂物再多，状态快照里也一定列出手里的工具', async (t) => {
+  it('背包里杂物再多，状态快照里也列出手里的工具和背包里的每一种（主人当面给的 2 个超频升级排在后面，只列前 15 种时它说身上没有）', async (t) => {
     const h = makeAgent()
     t.after(h.cleanup)
     const status = h.game.handlers['bot.status']!
@@ -81,7 +81,8 @@ describe('agent 的一轮决策', () => {
     await h.agent.whenIdle()
     const text = h.llm.lastUserText(0)
     assert.match(text, /^Tools: 1× TConstruct:pickaxe "Steel Pickaxe" \(85% durability\), 1× TConstruct:shovel "Steel Shovel" \(96% durability\)$/m)
-    assert.match(text, /^Inventory \(5 of 36 slots free\): 30× gregtech:gt\.metaitem\.01\/3000 "Dust 0".* and 13 more kinds$/m)
+    assert.match(text, /^Inventory \(5 of 36 slots free\): 30× gregtech:gt\.metaitem\.01\/3000 "Dust 0".*, 3× gregtech:gt\.metaitem\.01\/3027 "Dust 27"$/m)
+    assert.equal(text.includes('more kinds'), false)
   })
 
   it('任务结束会再次叫醒它，并且它能看到任务结果和上一轮的经过', async (t) => {

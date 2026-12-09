@@ -53,7 +53,7 @@ export async function buildSnapshot(
     const st: BotStatus = status.value
     online = st.online === true
     bodyIdle = online && !st.task && !st.queue?.length
-    lines.push(formatStatus({ ...st, name: st.name ?? botName }, { itemLimit: 15 }))
+    lines.push(formatStatus({ ...st, name: st.name ?? botName }))
   } else {
     const e: unknown = status.reason
     if (e instanceof BridgeError && e.code === 'disconnected') {
