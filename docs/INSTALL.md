@@ -7,7 +7,7 @@
 - 一台 GTNH 2.9.0 服务器，你能往 `mods/` 里放文件，也能重启。别的版本没试过。
 - 跑大脑的机器，装好 Node 24。和游戏服务器放在同一台最省事。
 - 只有自己编译 mod 时才要：JDK 25，并且能联网。第一次编译要下载 Minecraft 和 Forge 的开发依赖，几百 MB。
-- 一个大模型接口：OpenAI 兼容（Chat Completions）或 Anthropic 兼容（Messages）都行，要支持工具调用，上下文越大越好。
+- 一个大模型接口：OpenAI 兼容（Chat Completions）或 Anthropic 兼容（Messages）都行，要支持工具调用，上下文越大越好。也可以不用 API，改用本机的 ChatGPT 或 Claude 订阅，见第四步。
 - 建议准备：GTNH 2.9.0 的客户端整合包 zip 和 Python 3，用来生成中文的任务书、物品名和配方。
 - 可选：大脑机器上装 Chrome 或 Chromium。只有“按她的眼睛看一眼”的看图功能要用，没有也不影响别的。
 
@@ -82,6 +82,7 @@ python3 tools/make-packdata.py guide  --client <客户端包.zip> --out brain/pa
 
 1. **游戏连接**：口令文件填服务器目录下 `config/aiplayer/bridge-token.txt` 的完整路径。端口默认 25590，没改过就不用动。
 2. **模型**：添加服务商，填接口类型、服务地址、API key 和模型名，点“测试连接”。再给对话线、干活线各选一个模型。
+   用 ChatGPT 或 Claude 订阅时：先用运行大脑的系统用户登录相应 CLI（`codex login` 选 ChatGPT，或 `claude auth login` 选 Claude 账号），再在这里添加对应的订阅接口，模型名填 `default` 或具体型号，测试连接后分配给对话线或干活线。只用 API 或 ChatGPT 订阅时不用 npm。用 Claude 订阅还需要官方 Agent SDK 和平台原生程序：手动启动的，先在 `brain/` 运行 `npm ci --omit=dev --include=optional`（需要 npm 源或本机已有完整缓存）；用部署脚本的，已有 Claude 订阅配置时它会自动安装，首次部署就要用 Claude 可以执行 `AIPLAYER_CLAUDE_SDK=yes tools/live deploy`，见[部署说明](DEPLOY.md)。
 3. **玩家**：在“身份和听谁的”里给它起名字，填主人名单（你们的游戏名）。填了以后，只有主人能指挥它。
 
 然后点面板左上角玩家卡片上的 **上线**，它会出现在出生点。想让它直接出现在你身边，管理员在游戏里执行 `/aiplayer spawn <名字>`。
@@ -105,6 +106,7 @@ API key、记忆和对话历史都存在 `brain/data/` 里。别把它提交到 
 - 在出生点保护范围内，它和普通玩家一样，点不了也挖不了。
 - 图纸：把 `.schematic` 放进服务器的 `config/aiplayer/schematics/`，或者在面板上传。箱子、楼梯、机器这类带朝向或内容的方块它还不放，会列出来留给人。
 - 它算一个在线玩家。服务器按在线人数跳过夜晚时，它也算在人数里。
+- 订阅模式下，对话线、干活线和每个子任务各自续用自己的 CLI 会话。工具返回、新聊天和新的游戏状态都以增量发送。会话 ID 随游戏历史保存，重启后也可续接。清空历史、压缩改写上下文、更换模型，或上次调用中断导致进度无法确认时，会从大脑保存的历史重新建立会话。身体执行已排队动作期间无需调用模型。
 - 已知问题：
   - 库存统计不准。没上 AE 时，同一种东西分散在很多个箱子、抽屉里，备料和缺料检查可能少算；上了 AE 以后，ME 存储总线对着的箱子、JABBA 桶、末影箱、P2P 这些情况可能重复算或漏算。
   - 打不开铁门这类红石门；不会疾跑；要进被栅栏围住的地方时，可能挖地道绕进去。

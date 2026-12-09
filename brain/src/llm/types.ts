@@ -60,7 +60,8 @@ export type UserPart = TextPart | ToolResultPart | ImagePart
 export type AssistantPart = TextPart | ToolCallPart | OpaquePart
 
 export type UserMessage = { role: 'user'; content: UserPart[] }
-export type AssistantMessage = { role: 'assistant'; content: AssistantPart[] }
+export interface CliSession { id: string; revision: string; hash: string; codexEffortSet?: true }
+export type AssistantMessage = { role: 'assistant'; content: AssistantPart[]; cliSession?: CliSession }
 export type Message = UserMessage | AssistantMessage
 
 export interface ToolSpec {
@@ -71,6 +72,8 @@ export interface ToolSpec {
 }
 
 export interface GenerateRequest {
+  /** Defaults to the saved line history. Helpers keep their cursor only for their current run. */
+  sessionLifetime?: 'history' | 'process' | 'singleTurn'
   system: string
   messages: Message[]
   tools: ToolSpec[]
@@ -96,6 +99,8 @@ export interface Usage {
 export type StopReason = 'end' | 'tool_use' | 'max_tokens' | 'other'
 
 export interface GenerateResult {
+  /** Release this helper's idle session when the helper finishes or replaces its history. */
+  releaseSession?(): void
   message: AssistantMessage
   stopReason: StopReason
   usage: Usage
@@ -103,6 +108,7 @@ export interface GenerateResult {
 }
 
 export interface LlmClient {
+  close?(): void
   generate(req: GenerateRequest): Promise<GenerateResult>
 }
 
@@ -137,6 +143,7 @@ export interface UsageRecord {
 
 /** 面板用来渲染“适配器开关”的说明。 */
 export interface AdapterOptionInfo {
+  label?: string
   key: string
   description: string
   type: 'boolean' | 'enum'
@@ -153,11 +160,14 @@ export interface AdapterOptionInfo {
 export interface RemoteModel {
   /** 模型名：发请求时填的就是它。 */
   id: string
+  effortLevels?: string[]
+  supportsFast?: boolean
   /** 接口给的显示名，可能没有。 */
   label?: string
 }
 
 export interface AdapterDeps {
+  dataDir?: string
   /** 可替换的 fetch，默认用内置的。 */
   fetch?: typeof fetch
 }

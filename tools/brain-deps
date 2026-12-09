@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Prepares a brain checkout's runtime dependencies before a deploy switches to it.
+#
+#   tools/brain-deps claude <brain_dir> <node> <config.json>   prints yes or no: is the Claude SDK installed for it
+#   tools/brain-deps install <brain_dir> <node> <yes|no>       installs what that checkout needs
+#
+# The Claude Agent SDK is an optional dependency: it brings a native program of several hundred MB and is
+# only used by a Claude subscription. A deploy leaves it out, without calling npm at all while the brain has
+# no other runtime dependency, unless Claude is wanted:
+#   AIPLAYER_CLAUDE_SDK=auto   (default) wanted when the brain's saved settings have a Claude subscription
+#   AIPLAYER_CLAUDE_SDK=yes    always, for a first deploy or before adding the subscription in the panel
+#   AIPLAYER_CLAUDE_SDK=no     never
+# When it is wanted, the SDK and the native program for this machine are installed and checked offline; a
+# failure stops the deploy before anything is switched.
+set -euo pipefail
+
+sdk=@anthropic-ai/claude-agent-sdk
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '4,5p' "${BASH_SOURCE[0]}" | sed 's/^# *//' >&2; exit 2; }
+find_node() {
+    node=$(realpath -ms -- "$1")
+    [[ -x $node ]] || die "node not found at $node (set AIPLAYER_NODE)"
+    # Its directory goes on PATH for npm, in the shell's own form: a Windows drive colon would split PATH.
+    node_dir=$(cd -- "$(dirname -- "$node")" && pwd)
+}
+
+# How many dependencies the checkout cannot run without, and how it declares the SDK: required (commits from
+# before it became optional), optional or absent.
+declared() {
+    "$node" -p '
+        const pkg = require(require("node:path").resolve(process.argv[1], "package.json")), sdk = process.argv[2]
+        const how = pkg.dependencies?.[sdk] ? "required" : pkg.optionalDependencies?.[sdk] ? "optional" : "absent"
+        Object.keys(pkg.dependencies ?? {}).length + " " + how
+    ' "$1" "$sdk" || die "cannot read $1/package.json"
+}
+
+wanted() {
+    local config=$1
+    case ${AIPLAYER_CLAUDE_SDK:-auto} in
+        yes|no) printf '%s\n' "$AIPLAYER_CLAUDE_SDK" ;;
+        auto)
+            [[ -e $config || -L $config ]] || { echo no; return; }
+            # The settings hold API keys: say which file and why, never what is in it.
+            "$node" -e '
+                let config
+                try {
+                    config = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
+                } catch (e) {
+                    const why = e instanceof SyntaxError ? "it is not valid JSON" : e?.code ?? "it cannot be read"
+                    console.error(`error: cannot tell from ${process.argv[1]} whether a Claude subscription is configured: ${why}. Set AIPLAYER_CLAUDE_SDK=yes or no.`)
+                    process.exit(1)
+                }
+                const providers = Array.isArray(config?.providers) ? config.providers : []
+                console.log(providers.some(p => p?.kind === "claude-subscription") ? "yes" : "no")
+            ' "$config"
+            ;;
+        *) die "AIPLAYER_CLAUDE_SDK must be auto, yes or no (it is '$AIPLAYER_CLAUDE_SDK')" ;;
+    esac
+}
+
+claude() {
+    local required how
+    read -r required how < <(declared "$1")
+    case $how in
+        required) echo yes ;;
+        absent) echo no ;;
+        optional) wanted "$2" ;;
+        *) exit 1 ;;
+    esac
+}
+
+install() {
+    local dir=$1 claude=$2 required how
+    [[ $claude == yes || $claude == no ]] || usage
+    read -r required how < <(declared "$dir")
+    [[ -n ${how:-} ]] || exit 1
+    [[ $how == required ]] && claude=yes
+    [[ $how == absent ]] && claude=no
+    cd "$dir"
+    export PATH="$node_dir:$PATH"
+
+    if [[ $claude == yes || ( $how == absent && $required != 0 ) ]]; then
+        npm ci --omit=dev --include=optional --no-audit --no-fund
+    elif (( required > 0 )); then
+        # This also leaves out optional parts of the other dependencies; none has any today.
+        npm ci --omit=dev --omit=optional --no-audit --no-fund
+    fi
+    if [[ $claude == no ]]; then
+        [[ $how == optional ]] && printf 'Claude SDK: omitted (set AIPLAYER_CLAUDE_SDK=yes to include it)\n'
+        return 0
+    fi
+
+    # npm does not fail when an optional dependency could not be installed, so look at what is there.
+    "$node" --input-type=module <<'EOF' || die "the Claude SDK or its native program is missing or does not run; nothing was deployed"
+import { execFileSync } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const pkg = '@anthropic-ai/claude-agent-sdk'
+const entry = createRequire(resolve('package.json')).resolve(pkg)
+const { query } = await import(pathToFileURL(entry).href)
+if (typeof query !== 'function') throw new Error(`${pkg} does not export query`)
+const musl = process.platform === 'linux' && process.report?.getReport?.()?.header?.glibcVersionRuntime === undefined
+const suffixes = process.platform === 'linux'
+  ? (musl ? [`linux-${process.arch}-musl`, `linux-${process.arch}`] : [`linux-${process.arch}`, `linux-${process.arch}-musl`])
+  : [`${process.platform}-${process.arch}`]
+const ext = process.platform === 'win32' ? '.exe' : ''
+const req = createRequire(entry)
+let bin
+for (const suffix of suffixes) {
+  try { bin = req.resolve(`${pkg}-${suffix}/claude${ext}`); break } catch {}
+}
+if (!bin) throw new Error(`Missing native Claude CLI binary for ${process.platform}-${process.arch}`)
+execFileSync(bin, ['--version'], { stdio: 'ignore', timeout: 15_000 })
+EOF
+    printf 'Claude SDK: installed and checked\n'
+}
+
+case ${1:-} in
+    claude) [[ $# == 4 ]] || usage; find_node "$3"; claude "$2" "$4" ;;
+    install) [[ $# == 4 ]] || usage; find_node "$3"; install "$2" "$4" ;;
+    *) usage ;;
+esac

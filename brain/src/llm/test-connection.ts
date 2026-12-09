@@ -2,7 +2,7 @@ import { LlmError } from './errors.ts'
 import type { LlmErrorKind } from './errors.ts'
 import { textOf } from './messages.ts'
 import { createClient } from './registry.ts'
-import type { ProviderConfig, UsageRecord, UserPart } from './types.ts'
+import type { LlmClient, ProviderConfig, UsageRecord, UserPart } from './types.ts'
 import { errorText } from '../util.ts'
 
 /** 一张 32×32 的小图（白底，中间一个红方块，PNG）：测“这个模型收不收图”用。 */
@@ -27,20 +27,23 @@ export interface TestConnectionResult {
  */
 export async function testConnection(
   config: ProviderConfig,
-  opts: { fetch?: typeof fetch; signal?: AbortSignal; onUsage?: (record: UsageRecord) => void } = {},
+  opts: { dataDir?: string; fetch?: typeof fetch; signal?: AbortSignal; onUsage?: (record: UsageRecord) => void } = {},
 ): Promise<TestConnectionResult> {
   const started = performance.now()
   const elapsed = () => Math.round(performance.now() - started)
   const picture = config.vision === true ? { withPicture: true } : {}
   const content: UserPart[] = [{ type: 'text', text: 'Reply with the single word: pong' }]
   if (config.vision === true) content.push({ type: 'image', image: { label: 'a small test picture', mediaType: 'image/png', data: TEST_PICTURE } })
+  let client: LlmClient | undefined
   try {
-    const client = createClient(config, {
+    client = createClient(config, {
       retry: false,
+      dataDir: opts.dataDir,
       ...(opts.fetch ? { fetch: opts.fetch } : {}),
       ...(opts.onUsage ? { onUsage: opts.onUsage } : {}),
     })
     const result = await client.generate({
+      sessionLifetime: 'singleTurn',
       system: '',
       messages: [{ role: 'user', content }],
       tools: [],
@@ -65,5 +68,7 @@ export async function testConnection(
       error: { kind: 'unknown', message: errorText(e) },
       ...picture,
     }
+  } finally {
+    client?.close?.()
   }
 }

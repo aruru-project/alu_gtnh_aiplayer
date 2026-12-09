@@ -422,6 +422,7 @@ async function summarizeSegment(
   let result: GenerateResult
   try {
     result = await llm.generate({
+      sessionLifetime: 'singleTurn',
       system: summarySystem(opts.talk, opts.capChars),
       messages: [{ role: 'user', content: [{ type: 'text', text }] }],
       tools: [],

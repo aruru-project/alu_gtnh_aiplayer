@@ -71,7 +71,8 @@ describe('子思维：派出去、想完了交回', () => {
     // 交回的话很长：一个字都不能少
     const answer = `结论：做 64 块钢板要 96 个钢锭（卷板机 3 锭出 2 板），主仓库里有 64 个，还差 32 个。\n${'明细：'.repeat(800)}`
     const first = held(() => reply('先看看身上', [{ id: 'k1', name: 'get_status' }]))
-    h.helper!.enqueue(first.fn, reply(answer))
+    const release = t.mock.fn()
+    h.helper!.enqueue(first.fn, { ...reply(answer), releaseSession: release })
     h.talk.enqueue(reply('', [{ id: 'c1', name: 'start_helper', input: { task: TASK } }]), reply('我让一部分心思去算了，回头告诉你。'))
     h.agent.handleEvent(chat('Steve', 'Alu 钢锭够做 64 块钢板吗'))
 
@@ -102,6 +103,7 @@ describe('子思维：派出去、想完了交回', () => {
     assert.match(seen, /\[谁在跟你说话\] 这一轮没有人跟你说话。/)
     await h.agent.whenIdle()
     assert.equal(h.agent.helpers.busy(), false)
+    assert.equal(release.mock.callCount(), 1)
     // 内部的话：游戏里一句都没说
     assert.deepEqual(h.game.said, [])
 

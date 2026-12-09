@@ -18,6 +18,7 @@ import type { ResumeState } from './bridge/client.ts'
 import { DesignWorkspace } from './design/index.ts'
 import { createClient, listRemoteModels, testConnection } from './llm/index.ts'
 import type { LlmClient } from './llm/index.ts'
+import { pruneSessionCursors } from './llm/subscription.ts'
 import { loadItemIcons } from './packdata/icons.ts'
 import { loadPackData } from './packdata/index.ts'
 import { useLocalNames } from './tools/format.ts'
@@ -204,10 +205,11 @@ async function main(): Promise<void> {
     const provider = config.lineProvider(line)
     const fingerprint = JSON.stringify(provider ?? null)
     if (fingerprint === llms[line].fingerprint) return false
+    llms[line].client?.close?.()
     llms[line].fingerprint = fingerprint
     try {
       // 用量记在同一本账上：每日 token 上限是两条线合计的
-      llms[line].client = provider ? createClient(provider, { onUsage: (record) => usage.add(record.usage) }) : undefined
+      llms[line].client = provider ? createClient(provider, { dataDir, onUsage: (record) => usage.add(record.usage) }) : undefined
     } catch (e) {
       llms[line].client = undefined
       info(`[llm] ${line === 'talk' ? '对话线' : '干活线'}选的服务商配置用不了：${errorText(e)}`)
@@ -222,9 +224,10 @@ async function main(): Promise<void> {
     const provider = config.helperProvider()
     const fingerprint = JSON.stringify(provider ?? null)
     if (fingerprint === helperLlm.fingerprint) return
+    helperLlm.client?.close?.()
     helperLlm.fingerprint = fingerprint
     try {
-      helperLlm.client = provider ? createClient(provider, { onUsage: (record) => usage.add(record.usage) }) : undefined
+      helperLlm.client = provider ? createClient(provider, { dataDir, onUsage: (record) => usage.add(record.usage) }) : undefined
     } catch (e) {
       helperLlm.client = undefined
       info(`[llm] 子思维选的服务商配置用不了（先用对话线的）：${errorText(e)}`)
@@ -384,6 +387,7 @@ async function main(): Promise<void> {
   })
 
   // ── 面板 ──
+  const panelRequests = new AbortController()
   const panel = new PanelServer({
     comeBack: (reason) => presence?.comeBack(reason) ?? Promise.resolve(),
     config,
@@ -411,8 +415,10 @@ async function main(): Promise<void> {
     reminders,
     runs: runLogs,
     // 测试连接也花 token，一样记账
-    testConnection: (provider) => testConnection(provider, { onUsage: (record) => usage.add(record.usage) }),
-    listModels: (provider) => listRemoteModels(provider),
+    testConnection: (provider, signal) => testConnection(provider, {
+      dataDir, signal: AbortSignal.any([panelRequests.signal, signal]), onUsage: (record) => usage.add(record.usage),
+    }),
+    listModels: (provider, signal) => listRemoteModels(provider, { dataDir, signal: AbortSignal.any([panelRequests.signal, signal]) }),
   })
   const want = config.panelAddress()
   const bound = await panel.listen(want.host, want.port)
@@ -431,6 +437,13 @@ async function main(): Promise<void> {
     info('[bridge] 还没配置 bridge 口令文件，暂时不连游戏。在面板的“设置”页填，或用环境变量 AIPLAYER_BRIDGE_TOKEN_FILE 指定')
   }
 
+  const pruneCursors = () => {
+    if (agent.state('talk').turn || agent.state('work').turn) return
+    void pruneSessionCursors(dataDir, [talkHistory.get().turns, history.get().turns])
+      .catch(e => info(`[llm] 清理会话游标失败：${errorText(e)}`))
+  }
+  pruneCursors()
+  const cursorTimer = setInterval(pruneCursors, 60 * 60_000).unref()
   bridgeClient.start()
   reminders.start()
   agent.start()
@@ -440,12 +453,16 @@ async function main(): Promise<void> {
   const shutdown = (signal: string): void => {
     if (stopping) return
     stopping = true
+    panelRequests.abort()
+    clearInterval(cursorTimer)
     info(`收到 ${signal}，正在退出`)
     const force = setTimeout(() => process.exit(1), 8000)
     force.unref()
     void (async () => {
       reminders.stop()
       await Promise.all([agent.stop(), planner.close(), firstPerson.close()])
+      for (const line of Object.values(llms)) line.client?.close?.()
+      helperLlm.client?.close?.()
       bridgeClient.stop()
       await panel.close()
       resumeFile.flush()

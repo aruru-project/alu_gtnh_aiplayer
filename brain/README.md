@@ -25,7 +25,11 @@ npm start                 # 等于 node --disable-sigusr1 src/main.ts
 
 之后打开面板 → “设置 → 游戏连接”填 bridge 的口令文件 → “设置 → 模型”添加服务商并测试连接 → 左上角点“上线”。面板口令在“设置 → 面板口令”里改；忘了就看 `data/config.json` 里的 `panel.password`，直接改这个值也行（改完旧的登录全部失效）。
 
-`npm install` 只在要跑类型检查时才需要（装 `typescript` 和 `@types/node`）。
+从源码运行 Claude 订阅时，在 `brain/` 执行 `npm ci --omit=dev --include=optional` 安装官方 Agent SDK 及当前平台的原生程序。使用 API 或 Codex 可以跳过安装。开发时执行 `npm ci` 也会安装类型检查工具。部署脚本默认按目标实例保存的模型配置选择依赖。[部署说明](../docs/DEPLOY.md)
+
+Claude 连续决策沿用同一个子进程。历史重建后，旧进程空闲时立即退出，有请求在途时等请求结束再退出。当前会话空闲 30 分钟后释放进程，下次按保存的会话 ID 恢复。
+
+使用 ChatGPT 订阅时，让运行大脑的账号执行 `codex login` 并选择 ChatGPT 登录。大脑首次决策时通过标准输入输出启动 `codex app-server`（已验证 CLI 0.172.0）。同一大脑的对话线、干活线和子任务共用进程，每个会话单独发送决策、接收结果和取消任务。空闲会话可从磁盘恢复；停用最后一个 Codex 客户端后，正在执行的请求结束时进程退出。
 
 ### 产线规划
 
