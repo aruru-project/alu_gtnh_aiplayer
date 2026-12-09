@@ -107,6 +107,8 @@ public final class BotManager implements TaskQueue.Listener {
     public void onServerStarted() {
         saveFile = new File(DimensionManager.getCurrentSaveRootDirectory(), "aiplayer/bots.json");
         load();
+        // The world saves its teams, so those of a run that did not end cleanly are still there.
+        StatusTag.purge();
         // Other mods finish their own start-up in the same event, in no guaranteed order, and a login before
         // they are ready fails halfway. So bots come back a moment after the server has begun ticking.
         autoLoginIn = AUTO_LOGIN_DELAY;
@@ -130,6 +132,7 @@ public final class BotManager implements TaskQueue.Listener {
         for (Bot b : bots.values()) {
             if (b.online()) logout(b, "server stopping", true);
         }
+        StatusTag.purge();
         save();
         finishWrites();
     }
@@ -358,6 +361,7 @@ public final class BotManager implements TaskQueue.Listener {
     private void logout(Bot b, String reason, boolean keepTasks) {
         if (keepTasks) b.tasks.suspend();
         else b.tasks.interrupt("the bot went offline: " + reason);
+        b.clearStatusTag();
         BotConnection conn = b.conn;
         b.conn = null;
         b.motion.clear();

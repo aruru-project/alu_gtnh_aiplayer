@@ -149,6 +149,11 @@ public abstract class Task {
         result = finalResult();
     }
 
+    /** What a name tag says about this task right now; see {@link StatusLabel}. */
+    public final String statusSuffix() {
+        return StatusLabel.suffix(type, progressDone, progressTotal);
+    }
+
     public final JsonObject info() {
         JsonObject o = new JsonObject();
         o.addProperty("id", id);
