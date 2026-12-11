@@ -378,6 +378,106 @@ describe('服务器自己的保护', () => {
   })
 })
 
+describe('GregTech 单方块机器界面里只给自己画图用的值', () => {
+  // 测试服上的 LV 组装机（身体给的原样）。ghostCircuitIndex 总是电路号减一（没设是 -1）；auto_sync…:0 是这一轮做了几成，空着时 0/0 是 NaN。
+  // 日志里 bot 把“ghost 显示 10”和电路 11 一起记，把 NaN 当一个值抄来抄去。
+  const ASM = 'basicmachine.assembler.tier.01'
+  const assembler = (circuit: number, progress: string) => ({
+    open: true,
+    screen: 'ModularContainer',
+    slotCount: 45,
+    slots: [],
+    controls: [
+      { panel: ASM, key: 'powerfail:0', kind: 'switch', value: false, readOnly: true },
+      { panel: ASM, key: 'ghostCircuitIndex:0', kind: 'text', value: String(circuit - 1), readOnly: true },
+      { panel: ASM, key: `auto_sync:${ASM}:0`, kind: 'text', value: progress, readOnly: true },
+      { panel: ASM, key: `auto_sync:${ASM}:2`, kind: 'circuit', value: circuit, range: '0 (none) or 1-24' },
+    ],
+  })
+
+  it('有电路控件时不再列它的影子 ghostCircuitIndex；只读的数字写成数（NaN 写成现在没有值，长小数留三位）；data 里照旧一个不少', async (t) => {
+    const h = setup(t)
+    h.game.handlers['screen.open'] = () => assembler(0, 'NaN')
+    const idle = (await modelCalls(h, 'open_screen', { at: EXTRACTOR })).content.split('\n')
+    const at = idle.indexOf(`on panel "${ASM}":`)
+    assert.deepEqual(idle.slice(at - 1, at + 4), [
+      "Its controls besides slots (3; the names are the screen's own, use_control works them):",
+      `on panel "${ASM}":`,
+      '- powerfail:0 [switch, display only]: off',
+      `- auto_sync:${ASM}:0 [number, display only]: no value now`,
+      `- auto_sync:${ASM}:2 [programmed circuit]: none; use_control with value 0 (none) or 1–24 picks one, as clicking a number in its window does`,
+    ])
+    h.game.handlers['screen.open'] = () => assembler(5, '0.11333333333333333')
+    const running = await modelCalls(h, 'open_screen', { at: EXTRACTOR })
+    assert.match(running.content, new RegExp(`\\n- auto_sync:${ASM.replace(/\./g, '\\.')}:0 \\[number, display only\\]: 0\\.113\\n`))
+    assert.doesNotMatch(running.content, /ghostCircuitIndex/)
+    h.llm.enqueue(reply('', [{ name: 'start_routine', input: { code: `const r = await tool('open_screen', { at: ${JSON.stringify(EXTRACTOR)} }); return r.data.controls.map((c) => c.key)` } }]), reply(''))
+    h.agent.handleEvent(told('看看组装机的界面'))
+    await waitFor('the routine finished', () => h.agent.status().routine?.status === 'done')
+    assert.deepEqual(JSON.parse(h.agent.status().routine!.value!), ['powerfail:0', 'ghostCircuitIndex:0', `auto_sync:${ASM}:0`, `auto_sync:${ASM}:2`])
+  })
+
+  it('只读文字的数字写法：Infinity 照写、很小的数不被四舍五入成 0、整数原样、小写 infinity 是文字', async (t) => {
+    const h = setup(t)
+    const shownFor = async (value: string, readOnly = true): Promise<string> => {
+      h.game.handlers['screen.open'] = () => ({ open: true, screen: 'ModularContainer', slotCount: 0, slots: [], controls: [{ panel: ASM, key: 'v', kind: 'text', value, ...(readOnly ? { readOnly } : {}) }] })
+      const line = (await modelCalls(h, 'open_screen', { at: EXTRACTOR })).content.split('\n').find((l) => l.startsWith('- v '))
+      assert.ok(line, `no line for ${value}`)
+      return line
+    }
+    const cases: Array<[string, string]> = [
+      ['NaN', '- v [number, display only]: no value now'],
+      ['Infinity', '- v [number, display only]: Infinity'],
+      ['-Infinity', '- v [number, display only]: -Infinity'],
+      ['0.0002', '- v [number, display only]: 0.0002'],
+      ['-0.0002', '- v [number, display only]: -0.0002'],
+      ['1.234e-7', '- v [number, display only]: 1.23e-7'],
+      ['0.001', '- v [number, display only]: 0.001'],
+      ['0.11333333333333333', '- v [number, display only]: 0.113'],
+      ['0.9996', '- v [number, display only]: 0.999'],
+      ['-0.9996', '- v [number, display only]: -0.999'],
+      ['0.29', '- v [number, display only]: 0.29'],
+      ['0.0000', '- v [number, display only]: 0'],
+      ['9007199254740993', '- v [number, display only]: 9007199254740993'],
+      ['-12345678901234567890', '- v [number, display only]: -12345678901234567890'],
+      ['infinity', '- v [text, display only]: "infinity"'],
+      ['nan', '- v [text, display only]: "nan"'],
+      ['Running', '- v [text, display only]: "Running"'],
+    ]
+    for (const [value, line] of cases) assert.equal(await shownFor(value), line, value)
+  })
+
+  it('能编辑的文字控件里是数字串也还是 [text]', async (t) => {
+    const h = setup(t)
+    h.game.handlers['screen.open'] = () => ({ open: true, screen: 'ModularContainer', slotCount: 0, slots: [], controls: [{ panel: ASM, key: 'name', kind: 'text', value: '0.11333333333333333' }] })
+    assert.match((await modelCalls(h, 'open_screen', { at: EXTRACTOR })).content, /\n- name \[text\]: "0\.11333333333333333"\n/)
+  })
+
+  it('没有电路控件的界面上，叫 ghostCircuitIndex 的照样列出来', async (t) => {
+    const h = setup(t)
+    h.game.handlers['screen.open'] = () => ({ ...assembler(3, '0.5'), controls: assembler(3, '0.5').controls.filter((c) => c.kind !== 'circuit') })
+    assert.match((await modelCalls(h, 'open_screen', { at: EXTRACTOR })).content, /\n- ghostCircuitIndex:0 \[number, display only\]: 2\n/)
+  })
+
+  it('电路控件读不出号时，ghostCircuitIndex 是模型唯一能看到的号，照样列出来', async (t) => {
+    const h = setup(t)
+    const controls = assembler(3, '0.5').controls.map((c) => (c.kind === 'circuit' ? { ...c, value: undefined, unreadable: true } : c))
+    h.game.handlers['screen.open'] = () => ({ ...assembler(3, '0.5'), controls })
+    assert.match((await modelCalls(h, 'open_screen', { at: EXTRACTOR })).content, /\n- ghostCircuitIndex:0 \[number, display only\]: 2\n/)
+  })
+
+  it('电路控件排在 80 个以外没列出来时，ghostCircuitIndex 照样列出来', async (t) => {
+    const h = setup(t)
+    const [powerfail, ghostIndex, progress, circuit] = assembler(3, '0.5').controls
+    const filler = Array.from({ length: 80 }, (_, i) => ({ panel: ASM, key: `filler:${i}`, kind: 'switch', value: false, readOnly: true }))
+    h.game.handlers['screen.open'] = () => ({ ...assembler(3, '0.5'), controls: [powerfail, ghostIndex, progress, ...filler, circuit] })
+    const content = (await modelCalls(h, 'open_screen', { at: EXTRACTOR })).content
+    assert.match(content, /\n- ghostCircuitIndex:0 \[number, display only\]: 2\n/)
+    assert.doesNotMatch(content, /programmed circuit/)
+    assert.match(content, /Its controls besides slots \(84;/)
+  })
+})
+
 describe('机器自己的自动输出', () => {
   // 测试服上那台压缩机：物品自动输出开着，输出面朝下，下面是一个输入总线（身体给的原样）
   const COMPRESSOR = { x: -532, y: 72, z: 58, name: 'Basic Compressor', id: 'gregtech:gt.blockmachines', meta: 241, recipes: 'Compressor', recipeKey: 'gt.recipe.compressor', tier: 'LV', inputSlots: 1, outputSlots: 1, active: false, storedEU: 2048, inputVoltage: 32, autoOutput: { items: true, fluids: false, side: 'down', to: { x: -532, y: 71, z: 58, name: 'Input Bus (LV)' } } }

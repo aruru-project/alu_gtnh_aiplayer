@@ -16,6 +16,20 @@ const SLOTS_SHOWN = 80
 /** 文字里最多列这么多个控件（data 里是全的；身体自己最多给 200 个）。 */
 const CONTROLS_SHOWN = 80
 
+// 大小写要分：只有 JS 把数转成字的写法（NaN、Infinity、1e-7）才算数，界面自己写的 "infinity" 是文字
+const NUMBER_TEXT = /^(-?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?|NaN|-?Infinity)$/
+
+/** 只读数字文字的显示：整数写法原样（大整数不丢位），其余小数截到三位，更小的非零数留三位有效数字，NaN 才是没有值。 */
+function numberText(raw: string): string {
+  const t = raw.trim()
+  if (/^-?\d+$/.test(t)) return t
+  const n = Number(t)
+  if (Number.isNaN(n)) return 'no value now'
+  if (!Number.isFinite(n)) return String(n)
+  // 截掉而不四舍五入：进度 0.9996 是还差一点，写成 1 模型会当这一轮做完了
+  return String(Number(Math.abs(n) >= 0.001 ? String(n).replace(/(\.\d{3})\d+/, '$1') : n.toPrecision(3)))
+}
+
 /** 一个控件现在的样子：种类、当前值，只是显示用的标明。名字是界面自己起的，原样给。 */
 function controlLine(c: ScreenControl): string {
   const shown = (v: unknown): string => (typeof v === 'string' ? JSON.stringify(v) : compactJson(v, 120))
@@ -34,8 +48,13 @@ function controlLine(c: ScreenControl): string {
     }
     case 'choice':
       return `- ${c.key} [choice${fixed}]: ${shown(c.value)}${c.options && c.options.length > 0 ? ` of ${c.options.join(', ')}` : ''}`
-    case 'number':
     case 'text':
+      // 只显示用的文字常常是界面把一个数转成的字（GregTech 这一轮做了几成：0.11333333333333333，空着时 0/0 是 NaN）
+      if (c.readOnly === true && typeof c.value === 'string' && NUMBER_TEXT.test(c.value.trim())) {
+        return `- ${c.key} [number${fixed}]: ${numberText(c.value)}`
+      }
+      return `- ${c.key} [${c.kind}${fixed}]: ${shown(c.value)}`
+    case 'number':
       return `- ${c.key} [${c.kind}${fixed}]: ${shown(c.value)}`
     case 'button':
       return `- ${c.key} [button]${c.label ? `: "${c.label}"` : ''}`
@@ -49,7 +68,19 @@ function controlLine(c: ScreenControl): string {
 }
 
 /** 界面上格子以外的东西，按它们所在的面板分开列。 */
-function controlLines(controls: readonly ScreenControl[]): string[] {
+function controlLines(all: readonly ScreenControl[]): string[] {
+  // GregTech 的电路格旁边那个只读的 ghostCircuitIndex 总是电路号减一：电路控件已经写着号，再列它只会让模型以为有两个设置。
+  // 只在同一面板上读得出号的电路控件真的列在文字里时才省掉它；电路读不出或被截在 80 个以外，它是模型唯一能看到的号
+  const ghost = (c: ScreenControl) => c.readOnly === true && c.key.split(':')[0] === 'ghostCircuitIndex'
+  const circuitShown = (list: readonly ScreenControl[], at: string | undefined) => list.some((o) => o.kind === 'circuit' && o.panel === at && typeof o.value === 'number' && o.unreadable !== true)
+  const hidden = new Set(all.filter((c) => ghost(c) && circuitShown(all, c.panel)))
+  for (;;) {
+    const shown = all.filter((c) => !hidden.has(c)).slice(0, CONTROLS_SHOWN)
+    const kept = [...hidden].filter((c) => !circuitShown(shown, c.panel))
+    if (kept.length === 0) break
+    for (const c of kept) hidden.delete(c)
+  }
+  const controls = all.filter((c) => !hidden.has(c))
   const lines: string[] = [`Its controls besides slots (${controls.length}; the names are the screen's own, use_control works them):`]
   let panel: string | undefined
   for (const c of controls.slice(0, CONTROLS_SHOWN)) {
