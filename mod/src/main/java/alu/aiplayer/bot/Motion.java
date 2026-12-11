@@ -1,6 +1,7 @@
 package alu.aiplayer.bot;
 
 import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.potion.Potion;
 import net.minecraft.util.MathHelper;
 
 /**
@@ -10,12 +11,16 @@ import net.minecraft.util.MathHelper;
 public final class Motion {
 
     private static final float MAX_TURN_PER_TICK = 50.0F;
+    private static final float SPRINT_FORWARD = 0.8F;
+    private static final int SPRINT_MIN_FOOD = 6;
 
     private boolean moving;
     private double dirX;
     private double dirZ;
     public boolean jump;
     public boolean sneak;
+    /** Run instead of walk this tick. Only whoever knows the way ahead is clear and straight should ask. */
+    public boolean sprint;
     private boolean looking;
     private float lookYaw;
     private float lookPitch;
@@ -46,6 +51,7 @@ public final class Motion {
         moving = false;
         jump = false;
         sneak = false;
+        sprint = false;
         looking = false;
     }
 
@@ -84,6 +90,18 @@ public final class Motion {
         p.moveStrafing = strafe;
         p.setJumping(jump);
         if (p.isSneaking() != sneak) p.setSneaking(sneak);
+        // The conditions a client holds its own player to: moving forward, fed, able to see, not using an item, not in
+        // water. The flag is what makes the server move the body faster and what other players' clients show as
+        // running.
+        boolean run = sprint && !sneak
+            && forward >= SPRINT_FORWARD
+            && !p.isInWater()
+            && !p.isPotionActive(Potion.blindness)
+            && !p.isUsingItem()
+            && !p.capabilities.isFlying
+            && p.getFoodStats()
+                .getFoodLevel() > SPRINT_MIN_FOOD;
+        if (p.isSprinting() != run) p.setSprinting(run);
     }
 
     /** Snaps the view to a point immediately, for actions whose result depends on where the player looks. */

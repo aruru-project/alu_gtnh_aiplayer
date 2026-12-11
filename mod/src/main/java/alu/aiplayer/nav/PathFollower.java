@@ -2,8 +2,14 @@ package alu.aiplayer.nav;
 
 import java.util.List;
 
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockDoor;
+import net.minecraft.block.BlockFenceGate;
+import net.minecraft.block.BlockTrapDoor;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.util.MathHelper;
+import net.minecraft.world.World;
+import net.minecraftforge.fluids.IFluidBlock;
 
 import alu.aiplayer.act.Digger;
 import alu.aiplayer.act.ItemFilter;
@@ -27,6 +33,9 @@ public final class PathFollower {
         /** Planning again will not help; see failCode. */
         FAILED
     }
+
+    /** Level steps in a line that must lie ahead before the bot runs: room to slow down again. */
+    private static final int SPRINT_CLEAR_STEPS = 3;
 
     private final Bot bot;
     private final List<Step> steps;
@@ -111,7 +120,9 @@ public final class PathFollower {
             pushTicks = 0;
             doorTries = 0;
             rideWait = 0;
-            return index >= steps.size() ? Status.ARRIVED : Status.MOVING;
+            // Go straight on to the next step. Ending the tick here would leave the bot without input for it:
+            // one tick of braking in every block, and a run that breaks off and starts again each time.
+            return tick();
         }
         if (++stepTicks > limit(s)) return Status.BLOCKED;
 
@@ -166,6 +177,7 @@ public final class PathFollower {
                 } else {
                     pushTicks = 0;
                 }
+                bot.motion.sprint = pushTicks == 0 && p.onGround && straightAhead(p, SPRINT_CLEAR_STEPS);
                 break;
         }
         return Status.MOVING;
@@ -302,6 +314,51 @@ public final class PathFollower {
         }
         if (Math.abs(p.posY - s.y) > (swim && p.isInWater() ? 0.25 : 0.75)) return false;
         return !needsCentering() || centered(p, s.x, s.z, 0.3);
+    }
+
+    /**
+     * Whether the way goes on level and in one line for this many steps past the current one, so that running
+     * cannot carry the bot past a turn, a drop, a jump or the end of the path.
+     */
+    private boolean straightAhead(EntityPlayerMP p, int more) {
+        if (!bot.manager()
+            .config().sprint || index + more >= steps.size()) return false;
+        Step s = steps.get(index);
+        if (s.move != PathSearch.TRAVERSE) return false;
+        int dx = s.x - (index == 0 ? ox : steps.get(index - 1).x);
+        int dz = s.z - (index == 0 ? oz : steps.get(index - 1).z);
+        if (s.y != (index == 0 ? oy : steps.get(index - 1).y) || !plainGround(p, s)) return false;
+        Step from = s;
+        for (int i = 1; i <= more; i++) {
+            Step next = steps.get(index + i);
+            if (next.move != PathSearch.TRAVERSE || next.y != s.y || next.x - from.x != dx || next.z - from.z != dz)
+                return false;
+            if (!plainGround(p, next)) return false;
+            from = next;
+        }
+        return true;
+    }
+
+    /**
+     * Whether a step's cell is plain walking: the planner also walks level through water, ladder cells and doors,
+     * where a running body would splash in, catch on the ladder or hit the door before it opens.
+     */
+    private static boolean plainGround(EntityPlayerMP p, Step c) {
+        World w = p.worldObj;
+        for (int y = c.y; y <= c.y + 1; y++) {
+            Block b = w.getBlock(c.x, y, c.z);
+            if (b.getMaterial()
+                .isLiquid() || b instanceof IFluidBlock
+                || b instanceof BlockDoor
+                || b instanceof BlockFenceGate
+                || b instanceof BlockTrapDoor) return false;
+            try {
+                if (b.isLadder(w, c.x, y, c.z, p)) return false;
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Whether the bot should settle in the middle of this step's cell before going on. */

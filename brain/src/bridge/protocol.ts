@@ -105,6 +105,7 @@ export interface BotStatus {
   yaw?: number
   pitch?: number
   onGround?: boolean
+  sprinting?: boolean
   inWater?: boolean
   health?: number
   maxHealth?: number

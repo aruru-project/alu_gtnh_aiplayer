@@ -276,7 +276,7 @@ PlayerView（`world.player` 的结果，也是 `chat`、`whisper` 事件里的 `
 {
   "name":"Alu","uuid":"…","online":true,"dim":0,
   "pos":{"x":10.5,"y":64.0,"z":-3.5},"block":{"x":10,"y":64,"z":-4},
-  "yaw":90.0,"pitch":0.0,"onGround":true,"inWater":false,
+  "yaw":90.0,"pitch":0.0,"onGround":true,"sprinting":false,"inWater":false,   // sprinting：正在疾跑（平直路段自动跑，见配置 sprint）
   "health":20.0,"maxHealth":20.0,"food":20,"xpLevel":0,
   "heldSlot":0,"held":Item|null,
   "inventory":[{"slot":0,"id":"…","meta":0,"count":1,"name":"…","durability":0.83}],  // slot 0–8 快捷栏，9–35 背包；durability 是剩余比例，仅工具有

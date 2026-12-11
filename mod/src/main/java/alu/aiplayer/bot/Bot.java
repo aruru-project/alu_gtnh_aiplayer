@@ -100,6 +100,8 @@ public final class Bot implements BotConnection.Listener {
         ticksOnline++;
         if (p.getHealth() <= 0.0F || p.isDead) {
             if (deadTicks == 0) tasks.interrupt("the bot died");
+            // Movement is no longer applied, so nothing else turns the run off; a dead body is not running.
+            if (p.isSprinting()) p.setSprinting(false);
             if (++deadTicks >= RESPAWN_DELAY) {
                 deadTicks = 0;
                 conn.respawn();
@@ -502,6 +504,7 @@ public final class Bot implements BotConnection.Listener {
         o.addProperty("yaw", J.round(MathHelper.wrapAngleTo180_float(p.rotationYaw)));
         o.addProperty("pitch", J.round(p.rotationPitch));
         o.addProperty("onGround", p.onGround);
+        o.addProperty("sprinting", p.isSprinting());
         o.addProperty("inWater", p.isInWater());
         o.addProperty("health", J.round(p.getHealth()));
         o.addProperty("maxHealth", J.round(p.getMaxHealth()));

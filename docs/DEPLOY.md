@@ -16,7 +16,7 @@ cp "$JAR" "$SERVER/mods/aiplayer.jar"
 
 启动日志里看到 `Bridge listening on 127.0.0.1:25590` 就是装好了。首次启动会生成：
 
-- `$SERVER/config/aiplayer/aiplayer.json`：配置（端口、允许的指令、天然方块和垫脚方块清单、默认是否无敌、`newBotCommands`）。
+- `$SERVER/config/aiplayer/aiplayer.json`：配置（端口、允许的指令、天然方块和垫脚方块清单、默认是否无敌、平直路段是否疾跑 `sprint`、`newBotCommands`）。
   想让每个 bot 都用同一个皮肤，在里面写 `"newBotCommands": ["skin {name} set 某个正版用户名"]`，重启后对新建的 bot 生效。
 - `$SERVER/config/aiplayer/schematics/`：图纸目录，把 `.schematic` 放进去即可，不用重启。
 - `$SERVER/config/aiplayer/bridge-token.txt`：bridge 口令，只有属主可读。

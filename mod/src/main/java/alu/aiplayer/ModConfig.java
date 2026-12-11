@@ -29,6 +29,8 @@ public final class ModConfig {
     public List<String> newBotCommands = new ArrayList<>();
     public boolean defaultInvulnerable = true;
     public boolean defaultHunger = false;
+    /** Whether a bot runs along straight, level stretches of its way, as a player holding sprint would. */
+    public boolean sprint = true;
     /**
      * Commands a bot may run. An entry is one or more words; a command is allowed when it begins with all the words
      * of some entry ("team join" allows "team join base" but not "team leave").
@@ -118,6 +120,7 @@ public final class ModConfig {
         if (first != null) for (JsonElement e : first) c.newBotCommands.add(e.getAsString());
         c.defaultInvulnerable = J.bool(o, "defaultInvulnerable", c.defaultInvulnerable);
         c.defaultHunger = J.bool(o, "defaultHunger", c.defaultHunger);
+        c.sprint = J.bool(o, "sprint", c.sprint);
         c.allowedCommands = stringSet(o, "allowedCommands", c.allowedCommands);
         c.maxTravel = Math.max(16, J.i(o, "maxTravel", c.maxTravel));
         c.excludedTools = stringSet(o, "excludedTools", c.excludedTools);
@@ -165,6 +168,7 @@ public final class ModConfig {
         o.add("newBotCommands", toArray(newBotCommands));
         o.addProperty("defaultInvulnerable", defaultInvulnerable);
         o.addProperty("defaultHunger", defaultHunger);
+        o.addProperty("sprint", sprint);
         o.add("allowedCommands", toArray(new java.util.TreeSet<>(allowedCommands)));
         o.addProperty("maxTravel", maxTravel);
         o.add("excludedTools", toArray(new java.util.TreeSet<>(excludedTools)));
